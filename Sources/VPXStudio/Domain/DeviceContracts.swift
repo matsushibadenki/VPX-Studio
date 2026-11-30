@@ -17,6 +17,22 @@ enum DeviceCapability: String, Codable, Hashable {
     case lens
     case depth
     case timecode
+    case imu
+    case timeSync
+
+    // Control capabilities are declared by each adapter for its connected equipment.
+    // Gimbal axes and motion modes are independent. A move requires both.
+    case cameraRecordingControl
+    case cameraExposureControl
+    case cameraFocusControl
+    case cameraZoomControl
+    case gimbalPanControl
+    case gimbalTiltControl
+    case gimbalRollControl
+    case gimbalAngleControl
+    case gimbalSpeedControl
+    case gimbalStopControl
+    case deviceControlStatus
 }
 
 struct DeviceDescriptor: Identifiable, Hashable {

@@ -18,6 +18,45 @@ final class VideoClockProtectionTests: XCTestCase {
         XCTAssertNil(source.monitoringSnapshot().captured)
         source.stop() // Teardown is idempotent.
     }
+    @MainActor func testNodeRolesRestrictVideoSelectionAndSurviveReregistration() {
+        let registry = DeviceRegistry()
+        let camera = DeviceDescriptor(id: UUID(), displayName: "Camera", capabilities: [.video, .pose])
+        let tracker = DeviceDescriptor(id: UUID(), displayName: "Tracker", capabilities: [.pose])
+        let backup = DeviceDescriptor(id: UUID(), displayName: "Backup", capabilities: [.video])
+        registry.register(backup, role: .secondaryCamera)
+        registry.register(camera, role: .primaryCamera)
+        registry.register(tracker, role: .primaryCamera)
+        for descriptor in [camera, backup, tracker] { registry.updateState(for: descriptor.id, to: .connected) }
+        XCTAssertEqual(registry.preferredVideoSource, camera.id)
+        XCTAssertEqual(registry.devices.first { $0.id == tracker.id }?.role, .trackerOnly)
+        XCTAssertFalse(registry.setRole(.secondaryCamera, for: tracker.id))
+        XCTAssertTrue(registry.setRole(.monitorOnly, for: camera.id))
+        XCTAssertEqual(registry.preferredVideoSource, backup.id)
+        registry.register(camera, role: .primaryCamera)
+        XCTAssertEqual(registry.devices.first { $0.id == camera.id }?.role, .monitorOnly)
+        XCTAssertFalse(registry.devices.first { $0.id == camera.id }?.canSelectVideo ?? true)
+    }
+
+    func testTrackingRoleDropsVideoBeforeDecodeAndPreservesClock() throws {
+        let source = CaptureNodeHEVCVideoSource(hello: .init(nodeID: UUID(), displayName: "Node", capabilities: [.video, .pose, .imu, .timeSync]))
+        XCTAssertEqual(source.descriptor.capabilities, [.video, .pose, .imu, .timeSync])
+        let now = DispatchTime.now().uptimeNanoseconds
+        source.updateClockModel(.init(nodeClockOffsetNanoseconds: 0, roundTripNanoseconds: 20,
+            jitterNanoseconds: 2, acceptedSampleCount: 1), acceptedAtNanoseconds: now)
+        var requests = 0
+        source.onKeyFrameNeeded = { requests += 1 }
+        source.setVideoAllowedByRole(false)
+        let frame = CaptureEncodedVideoFrame(header: .init(sequence: 1, captureTimeNanoseconds: now,
+            width: 16, height: 16, codec: "hvc1", isKeyFrame: true), encodedData: Data([0]))
+        XCTAssertNoThrow(try source.receive(frame))
+        XCTAssertTrue(source.hasCurrentClock(at: now))
+        XCTAssertNil(source.monitoringSnapshot().captured)
+        source.setVideoAllowedByRole(true)
+        XCTAssertEqual(requests, 1)
+        source.setVideoAllowedByRole(true)
+        XCTAssertEqual(requests, 1)
+    }
+
     func testClockExpiryRecoveryAndReconnectResetAreNodeLocal() {
         let a = CaptureNodeHEVCVideoSource(hello: .init(nodeID: UUID(), displayName: "A", capabilities: [.video]))
         let b = CaptureNodeHEVCVideoSource(hello: .init(nodeID: UUID(), displayName: "B", capabilities: [.video]))

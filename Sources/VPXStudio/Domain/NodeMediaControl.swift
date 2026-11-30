@@ -7,6 +7,8 @@ struct NodeMediaControl: Codable {
     private(set) var sentAt: UInt64?
     private(set) var failed = false
 
+    var readyForProduction: Bool { suspended == false && pending == nil }
+
     mutating func request(suspend: Bool, now: UInt64) -> CaptureNodeControlCommand? {
         guard pending == nil else { return nil }
         let command = CaptureNodeControlCommand(action: suspend ? .suspendMedia : .resumeMedia)

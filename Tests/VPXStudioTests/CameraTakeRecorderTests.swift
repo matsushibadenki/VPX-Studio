@@ -310,6 +310,28 @@ final class CameraTakeRecorderTests: XCTestCase {
                 colorMetadata: .init(colorPrimaries: nil, transferFunction: nil, yCbCrMatrix: nil),
                 pixelBuffer: pixelBuffer, quality: .nominal)
         }
+        let secondary = UUID()
+        typealias BandwidthSample = CameraTakeRecorder.BandwidthHistory.Sample
+        let primary = BandwidthSample(nodeID: source, name: "Primary", state: .streaming,
+            quality: .standard, megabitsPerSecond: 12)
+        let initial = BandwidthSample(nodeID: secondary, name: "Secondary", state: .streaming,
+            quality: .standard, megabitsPerSecond: 16)
+        let jitter = BandwidthSample(nodeID: secondary, name: "Secondary", state: .streaming,
+            quality: .standard, megabitsPerSecond: 17)
+        let reduced = BandwidthSample(nodeID: secondary, name: "Secondary", state: .streaming,
+            quality: .reduced, megabitsPerSecond: 8)
+        let slower = BandwidthSample(nodeID: secondary, name: "Secondary", state: .streaming,
+            quality: .reduced, megabitsPerSecond: 5)
+        let paused = BandwidthSample(nodeID: secondary, name: "Secondary", state: .paused,
+            quality: .reduced, megabitsPerSecond: nil)
+        let disconnected = BandwidthSample(nodeID: secondary, name: "Secondary", state: .disconnected,
+            quality: nil, megabitsPerSecond: nil)
+        store.observeRecordingBandwidth([primary, initial], now: 100)
+        store.observeRecordingBandwidth([primary, jitter], now: 200)
+        store.observeRecordingBandwidth([primary, reduced], now: 300)
+        store.observeRecordingBandwidth([slower], now: 400)
+        store.observeRecordingBandwidth([paused], now: 500)
+        store.observeRecordingBandwidth([disconnected], now: 600)
         store.observeRecordingClock(sourceID: UUID(), freshness: .current, uncertaintyMilliseconds: 100)
         store.observeRecordingClock(sourceID: source, freshness: .current, uncertaintyMilliseconds: 4)
         store.observeRecordingClock(sourceID: source, freshness: .current, uncertaintyMilliseconds: 2)
@@ -328,6 +350,9 @@ final class CameraTakeRecorderTests: XCTestCase {
         XCTAssertEqual(review.manifest.provenance?.recording?.inputSequenceGaps, 2)
         let clock = try XCTUnwrap(review.manifest.provenance?.recording?.clock)
         XCTAssertEqual(clock, .init(current: 2, stale: 1, unmeasured: 1, peakUncertaintyMilliseconds: 4))
+        let history = try XCTUnwrap(review.manifest.provenance?.recording?.bandwidthHistory)
+        XCTAssertEqual(history.events.map(\.elapsedNanoseconds), [0, 0, 200, 300, 400, 500])
+        XCTAssertEqual(history.events.map(\.sample), [primary, initial, reduced, slower, paused, disconnected])
         let sceneAsset = try XCTUnwrap(review.manifest.assets.first { $0.role == .scene })
         let archived = try JSONDecoder().decode(TakeSceneSnapshot.self,
             from: Data(contentsOf: url.appendingPathComponent(sceneAsset.relativePath)))
@@ -345,6 +370,7 @@ final class CameraTakeRecorderTests: XCTestCase {
         XCTAssertTrue(playable)
         let stats = try JSONDecoder().decode(CameraTakeRecorder.Statistics.self,
             from: Data(contentsOf: url.appendingPathComponent("recording.json")))
+        XCTAssertEqual(stats.bandwidthHistory, history)
         XCTAssertEqual(stats.frames, 2)
         XCTAssertEqual(stats.sourceID, source)
         XCTAssertEqual(stats.clock, clock)

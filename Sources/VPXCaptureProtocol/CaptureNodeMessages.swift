@@ -25,17 +25,20 @@ public struct CaptureNodeHello: Codable, Sendable, Equatable {
     public let nodeID: UUID
     public let displayName: String
     public let capabilities: Set<CaptureNodeCapability>
+    public let supportsAdaptiveVideo: Bool?
 
     public init(
         nodeID: UUID,
         displayName: String,
         capabilities: Set<CaptureNodeCapability>,
-        protocolVersion: Int = CaptureNodeHello.currentProtocolVersion
+        protocolVersion: Int = CaptureNodeHello.currentProtocolVersion,
+        supportsAdaptiveVideo: Bool? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.nodeID = nodeID
         self.displayName = displayName
         self.capabilities = capabilities
+        self.supportsAdaptiveVideo = supportsAdaptiveVideo
     }
 }
 
@@ -400,6 +403,46 @@ public struct CaptureVideoProfile: Codable, Sendable, Equatable {
     )
 }
 
+public enum CaptureVideoQuality: String, Codable, Sendable, CaseIterable {
+    case standard, reduced, minimum
+
+    public func frameRate(for profile: CaptureVideoProfile) -> UInt32 {
+        switch self {
+        case .standard: profile.frameRate
+        case .reduced: max(1, min(profile.frameRate, 24))
+        case .minimum: max(1, min(profile.frameRate, 12))
+        }
+    }
+
+    public func bitRate(for profile: CaptureVideoProfile) -> UInt32 {
+        switch self {
+        case .standard: profile.bitRate
+        case .reduced: min(profile.bitRate, 12_000_000)
+        case .minimum: min(profile.bitRate, 4_000_000)
+        }
+    }
+}
+
+/// A timestamp gate for encoder input. It leaves source sequence and sensor
+/// timestamps intact so a retained AR frame still matches its Pose and depth.
+public struct CaptureVideoCadence: Sendable {
+    private var next: UInt64?
+    public init() {}
+    public mutating func reset() { next = nil }
+
+    public mutating func accepts(timestamp: UInt64, frameRate: UInt32) -> Bool {
+        let period = 1_000_000_000 / UInt64(max(1, frameRate))
+        let tolerance = min(1_000_000, period / 8)
+        if let next, timestamp < next, next - timestamp > tolerance { return false }
+        let base: UInt64
+        if let next, timestamp < next || timestamp - next < period { base = next }
+        else { base = timestamp }
+        let deadline = base.addingReportingOverflow(period)
+        next = deadline.overflow ? nil : deadline.partialValue
+        return true
+    }
+}
+
 public enum CaptureNodeControlAction: String, Codable, Sendable {
     case suspendMedia, resumeMedia
     case startVideo
@@ -415,15 +458,18 @@ public struct CaptureNodeControlCommand: Codable, Sendable, Equatable {
     public let commandID: UUID
     public let action: CaptureNodeControlAction
     public let videoProfile: CaptureVideoProfile?
+    public let videoQuality: CaptureVideoQuality?
 
     public init(
         commandID: UUID = UUID(),
         action: CaptureNodeControlAction,
-        videoProfile: CaptureVideoProfile? = nil
+        videoProfile: CaptureVideoProfile? = nil,
+        videoQuality: CaptureVideoQuality? = nil
     ) {
         self.commandID = commandID
         self.action = action
         self.videoProfile = videoProfile
+        self.videoQuality = videoQuality
     }
 }
 

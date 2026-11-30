@@ -51,7 +51,7 @@ final class StudioModel {
     var mode: StudioMode = .build {
         didSet {
             if mode == .live || mode == .record {
-                guard calibrationIssue == nil else { mode = oldValue; return }
+                guard productionBlockerKey == nil else { mode = oldValue; return }
                 debugView = .composite
             }
         }
@@ -62,7 +62,7 @@ final class StudioModel {
     func selectSource(_ id: UUID) {
         guard mode != .live, mode != .record, !isRecording else { return }
         guard let device = deviceRegistry.devices.first(where: { $0.id == id }),
-              device.state == .connected, device.descriptor.capabilities.contains(.video) else { return }
+              device.canSelectVideo else { return }
         cancelCheckerboardSolve()
         if isBenchmarkRunning, benchmarkSource?.descriptor.id != id {
             benchmarkSource?.stop()
@@ -75,6 +75,47 @@ final class StudioModel {
         selectedTrackingNodeID = device.descriptor.capabilities.contains(.pose) && (captureNodeSources[id] != nil || benchmarkSource?.descriptor.id == id) ? id : nil
         trackingQuality = .lost
         realtimeCore.latestVideoFrame.selectSource(id)
+        if adaptivePauseOwners.contains(id) { requestNodeMedia(false, nodeID: id, automatic: true) }
+    }
+    var productionBlockerKey: LocalizationKey? {
+        if let id = selectedSourceID {
+            if mediaControls[id]?.readyForProduction == false { return .nodeMediaProductionBlocked }
+            if let quality = adaptiveControls[id],
+               quality.quality != .standard || quality.requested != nil || quality.isUncertain {
+                return .adaptiveProductionBlocked
+            }
+        }
+        return calibrationIssue?.localizationKey
+    }
+
+    var canChangeNodeRole: Bool { mode != .live && mode != .record && !isRecording && !isPreparingRecording }
+
+    func setNodeRole(_ role: DeviceRole, for id: UUID) {
+        guard canChangeNodeRole, let source = captureNodeSources[id],
+              deviceRegistry.setRole(role, for: id) else { return }
+        source.setVideoAllowedByRole(role.allowsVideo)
+        diagnosticEvents.observe(stream: .nodeRole, nodeID: id, state: role.rawValue,
+                                 hostTime: DispatchTime.now().uptimeNanoseconds)
+        if !role.allowsVideo { captureDepthBuffers.removeValue(forKey: id) }
+        if !role.allowsTracking {
+            nodeMotion.removeValue(forKey: id)
+            poseHealth.removeValue(forKey: id)
+            poseTimelines.removeValue(forKey: id)
+            poseJitterBuffers.removeValue(forKey: id)
+            poseMotionFilters.removeValue(forKey: id)
+        }
+        if selectedSourceID == id && !role.allowsVideo {
+            cancelCheckerboardSolve()
+            selectedSourceID = nil
+            selectedSourceName = ""
+            selectedTrackingNodeID = nil
+            trackingQuality = .lost
+            realtimeCore.latestVideoFrame.selectSource(nil)
+        }
+        if selectedSourceID == nil, let preferred = deviceRegistry.preferredVideoSource {
+            selectSource(preferred)
+        }
+        nodeMonitoring = monitoringSnapshots(now: DispatchTime.now().uptimeNanoseconds)
     }
     var trackingQuality: StreamQuality = .lost
     var rendererStatus: StudioStatus = .preparingMetalRenderer
@@ -137,6 +178,7 @@ final class StudioModel {
                 }
                 self.microphone = microphone
                 isRecording = true
+                recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds)
             } catch {
                 if recordingStartID == id { recordingError = String(describing: error) }
             }
@@ -145,7 +187,7 @@ final class StudioModel {
 
     var canStartCameraRecording: Bool {
         guard !isRecording, !isFinalizingRecording, !isBenchmarkRunning, let id = selectedSourceID,
-              benchmarkSource?.descriptor.id != id, calibrationIssue == nil else { return false }
+              benchmarkSource?.descriptor.id != id, productionBlockerKey == nil else { return false }
         return deviceRegistry.devices.contains { $0.id == id && $0.state == .connected }
     }
 
@@ -161,7 +203,8 @@ final class StudioModel {
                 sceneSnapshot: TakeSceneSnapshot(scene: scene))
             guard realtimeCore.startRecording(recorder, sourceID: id) else { return }
             isRecording = true
-            if !isRecording { _ = realtimeCore.latestVideoFrame.stopRecording() }
+            if isRecording { recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds) }
+            else { _ = realtimeCore.latestVideoFrame.stopRecording() }
         } catch { recordingError = String(describing: error) }
     }
 
@@ -180,7 +223,7 @@ final class StudioModel {
 
     var isRecording = false {
         didSet {
-            if isRecording && calibrationIssue != nil { isRecording = false }
+            if isRecording && productionBlockerKey != nil { isRecording = false }
             if isRecording { debugView = .composite }
         }
     }
@@ -372,7 +415,10 @@ final class StudioModel {
     func loadScene(from url: URL) async {
         guard mode != .live, mode != .record, !isRecording else { return }
         do {
-            let loaded = try await Task.detached { try GLTFSceneLoader.load(url) }.value
+            let loaded = try await Task.detached {
+                if url.pathExtension.lowercased() == "glb" || url.lastPathComponent.hasSuffix(".threex.json") { return try ThreeXScene.load(url) }
+                return try GLTFSceneLoader.load(url)
+            }.value
             guard mode != .live, mode != .record, !isRecording else { return }
             scene = loaded
             resetTrackingOrigin()
@@ -459,6 +505,10 @@ final class StudioModel {
                 reprojectionRMSEPixels: solution.rmsePixels,sampleCount: observation.imagePoints.count)
             profile.intrinsicsMeasurement = originalProfile?.intrinsicsMeasurement
             profile.capturedLens = originalProfile?.capturedLens
+            // Solving new extrinsics invalidates the uncertainty of the previous pose.
+            profile.parameterEvidence = originalProfile?.parameterEvidence?.filter {
+                $0.parameter != .stageTranslationMeters && $0.parameter != .stageRotationDegrees
+            }
             profile.checkerboardMeasurement = solution.measurement
             try profile.validate()
             resetTrackingOrigin()
@@ -528,16 +578,110 @@ final class StudioModel {
     private var mediaControls: [UUID: NodeMediaControl] = [:]
     private var captureControlChannels: [UUID: CaptureSecureChannel] = [:]
 
+    var adaptiveVideoEnabled = false
+    var adaptiveBandwidthBudgetMbps = 80.0
+    private var adaptivePolicy = NodeVideoAdaptation()
+    private var adaptiveControls: [UUID: NodeVideoQualityControl] = [:]
+    private var adaptiveLoads: [UUID: NodeVideoLoad] = [:]
+    private var adaptivePauseOwners: Set<UUID> = []
+    private var manualMediaOverrides: Set<UUID> = []
+
+    func canSetNodeMediaSuspended(_ suspended: Bool, nodeID: UUID) -> Bool {
+        !suspended || nodeID != selectedSourceID || canChangeNodeRole
+    }
+
     func setNodeMediaSuspended(_ suspended: Bool, nodeID: UUID) {
-        guard let channel = captureControlChannels[nodeID],
+        requestNodeMedia(suspended, nodeID: nodeID, automatic: false)
+    }
+
+    private func requestNodeMedia(_ suspended: Bool, nodeID: UUID, automatic: Bool) {
+        guard canSetNodeMediaSuspended(suspended, nodeID: nodeID),
+              let channel = captureControlChannels[nodeID],
               captureConnections[nodeID] == channel.connectionID else { return }
         var control = mediaControls[nodeID] ?? NodeMediaControl()
         guard let command = control.request(suspend: suspended, now: DispatchTime.now().uptimeNanoseconds) else { return }
-        do { try channel.sendControl(CaptureMessageEnvelope(kind: .control, payload: command)) }
-        catch { control.fail() }
+        if !automatic {
+            adaptivePauseOwners.remove(nodeID)
+            manualMediaOverrides.insert(nodeID)
+        }
+        do {
+            try channel.sendControl(CaptureMessageEnvelope(kind: .control, payload: command))
+            if automatic && suspended { adaptivePauseOwners.insert(nodeID) }
+        } catch { control.fail() }
         mediaControls[nodeID] = control
         nodeMonitoring = monitoringSnapshots(now: DispatchTime.now().uptimeNanoseconds)
     }
+
+    private func captureAdmissionBudget(now: UInt64) -> NodeAdmissionPolicy.Budget? {
+        guard adaptiveVideoEnabled else { return nil }
+        let budget = adaptiveBandwidthBudgetMbps.isFinite ? max(1, adaptiveBandwidthBudgetMbps) : 80
+        var loadsByConnection: [UUID: NodeVideoLoad] = [:]
+        var provisionalQuality: [UUID: CaptureVideoQuality] = [:]
+        for (nodeID, connection) in captureConnections {
+            let control = adaptiveControls[nodeID]
+            let current = control?.quality ?? .standard
+            let requested = control?.requested ?? current
+            provisionalQuality[connection] = control?.isUncertain == true ? .standard :
+                (requested.bitRate(for: .uhd60HEVC) > current.bitRate(for: .uhd60HEVC) ? requested : current)
+            let recentlyChanged: Bool
+            if let acknowledgedAt = control?.acknowledgedAt {
+                recentlyChanged = now >= acknowledgedAt && now - acknowledgedAt < 2_000_000_000
+            } else {
+                recentlyChanged = false
+            }
+            if mediaControls[nodeID]?.readyForProduction == true, control?.requested == nil,
+               control?.isUncertain != true, !recentlyChanged {
+                loadsByConnection[connection] = adaptiveLoads[nodeID]
+            }
+        }
+        return .init(bandwidthMbps: budget, sampledAt: now, loadsByConnection: loadsByConnection,
+                     provisionalQualityByConnection: provisionalQuality)
+    }
+
+    private func updateAdaptiveVideo(now: UInt64) {
+        let devices = deviceRegistry.devices.filter { $0.canSelectVideo && captureConnections[$0.id] != nil }
+        adaptiveLoads = [:]
+        for device in devices {
+            adaptiveLoads[device.id] = captureNodeSources[device.id]?.loadSnapshot(now: now)
+            adaptiveControls[device.id]?.expire(now: now)
+        }
+        let activeDevices = devices.filter { mediaControls[$0.id]?.suspended == false && adaptiveLoads[$0.id] != nil }
+        let anchor = activeDevices.first { $0.id == selectedSourceID }?.id ??
+            activeDevices.first { $0.role == .primaryCamera }?.id ?? activeDevices.first?.id
+        let candidates = devices.map { device in
+            let id = device.id
+            let selected = id == selectedSourceID
+            let quality = adaptiveControls[id] ?? NodeVideoQualityControl()
+            let autoPaused = adaptivePauseOwners.contains(id)
+            let media = mediaControls[id]
+            let mayChange = (!selected || canChangeNodeRole) && (!adaptiveVideoEnabled || !manualMediaOverrides.contains(id)) &&
+                media?.pending == nil && quality.requested == nil &&
+                (media?.suspended == false || (autoPaused && media?.failed != true))
+            return NodeVideoAdaptation.Node(id: id,
+                priority: selected ? 2 : device.role == .primaryCamera ? 1 : 0,
+                load: media?.suspended == false ? adaptiveLoads[id] : nil, quality: quality.quality,
+                supportsQuality: captureNodeSources[id]?.supportsAdaptiveVideo == true && !quality.unavailable,
+                automaticallyPaused: autoPaused && media?.suspended == true, canChange: mayChange,
+                canPause: !selected && id != anchor)
+        }
+        let admissionBudget = captureAdmissionBudget(now: now)
+        captureNodeHost?.updateAdmissionBudget(admissionBudget)
+        let budget = admissionBudget?.bandwidthMbps ?? 80
+        guard let action = adaptivePolicy.evaluate(now: now, enabled: adaptiveVideoEnabled,
+            budgetMbps: budget, nodes: candidates) else { return }
+        switch action {
+        case .pause(let id): requestNodeMedia(true, nodeID: id, automatic: true)
+        case .resume(let id): requestNodeMedia(false, nodeID: id, automatic: true)
+        case .quality(let id, let quality):
+            guard let channel = captureControlChannels[id], captureConnections[id] == channel.connectionID else { return }
+            var control = adaptiveControls[id] ?? NodeVideoQualityControl()
+            guard let command = control.request(quality, now: now) else { return }
+            do { try channel.sendControl(CaptureMessageEnvelope(kind: .control, payload: command)) }
+            catch { control.fail() }
+            adaptiveControls[id] = control
+        }
+    }
+
     private(set) var admissionEvents: [NodeAdmissionEvent] = []
     let admissionLimits = NodeAdmissionPolicy.Limits.standard
     private var captureConnections: [UUID: UUID] = [:]
@@ -698,24 +842,48 @@ final class StudioModel {
         guard captureNodeHost == nil else { return }
         do {
             let credential = try CapturePairingCredential.create()
-            let host = CaptureNodeBonjourHost(credential: credential, limits: admissionLimits)
+            let host = CaptureNodeBonjourHost(credential: credential, limits: admissionLimits,
+                budget: captureAdmissionBudget(now: DispatchTime.now().uptimeNanoseconds))
             admissionEvents.removeAll()
             host.onMediaControlResult = { [weak self, weak host] nodeID, connectionID, result in
                 Task { @MainActor [weak self, weak host] in
                     guard let self, let host, captureNodeHost === host,
-                          captureConnections[nodeID] == connectionID,
-                          var control = mediaControls[nodeID] else { return }
-                    let accepted = control.complete(result, now: DispatchTime.now().uptimeNanoseconds)
+                          captureConnections[nodeID] == connectionID else { return }
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if result.videoQuality != nil {
+                        guard var quality = adaptiveControls[nodeID] else { return }
+                        let handled = quality.complete(result, now: now)
+                        adaptiveControls[nodeID] = quality
+                        if handled, result.accepted == true {
+                            diagnosticEvents.observe(stream: .videoQuality, nodeID: nodeID, state: quality.quality.rawValue, hostTime: now)
+                        }
+                        recordNodeBandwidth(now: now)
+                        nodeMonitoring = monitoringSnapshots(now: now)
+                        return
+                    }
+                    guard var control = mediaControls[nodeID] else { return }
+                    let accepted = control.complete(result, now: now)
                     mediaControls[nodeID] = control
                     guard accepted else { return }
                     captureNodeSources[nodeID]?.setMediaSuspended(result.suspended)
+                    adaptiveLoads.removeValue(forKey: nodeID)
                     captureDepthBuffers.removeValue(forKey: nodeID)
                     realtimeCore.latestVideoFrame.setSuspended(result.suspended, sourceID: nodeID, sessionID: connectionID)
+                    if adaptivePauseOwners.contains(nodeID) {
+                        diagnosticEvents.observe(stream: .videoQuality, nodeID: nodeID,
+                            state: result.suspended ? "adaptivePaused" : (adaptiveControls[nodeID]?.quality ?? .standard).rawValue,
+                            hostTime: now)
+                    }
                     if !result.suspended {
+                        adaptivePauseOwners.remove(nodeID)
                         try? captureControlChannels[nodeID]?.sendControl(CaptureMessageEnvelope(kind: .control,
                             payload: CaptureNodeControlCommand(action: .requestKeyFrame)))
                     }
-                    nodeMonitoring = monitoringSnapshots(now: DispatchTime.now().uptimeNanoseconds)
+                    if result.suspended, adaptivePauseOwners.contains(nodeID), selectedSourceID == nodeID {
+                        requestNodeMedia(false, nodeID: nodeID, automatic: true)
+                    }
+                    recordNodeBandwidth(now: now)
+                    nodeMonitoring = monitoringSnapshots(now: now)
                 }
             }
             host.onAdmissionRejected = { [weak self, weak host] hello, reason in
@@ -726,10 +894,10 @@ final class StudioModel {
                     if admissionEvents.count > 32 { admissionEvents.removeFirst(admissionEvents.count - 32) }
                 }
             }
-            host.onHello = { [weak self, weak host] hello, channel in
+            host.onHello = { [weak self, weak host] hello, channel, initialQuality in
                 Task { @MainActor [weak self, weak host] in
                     guard let self, let host, captureNodeHost === host else { return }
-                    attachCaptureNode(hello: hello, channel: channel)
+                    attachCaptureNode(hello: hello, channel: channel, initialQuality: initialQuality)
                 }
             }
             host.onFailure = { [weak self] error in
@@ -742,6 +910,7 @@ final class StudioModel {
                     guard let self, captureConnections[nodeID] == connectionID else { return }
                     switch payload {
                     case .motion(let sample):
+                        guard deviceRegistry.devices.first(where: { $0.id == nodeID })?.role.allowsTracking == true else { return }
                         let now = DispatchTime.now().uptimeNanoseconds
                         guard sample.isValid,
                               nodeMotion[nodeID].map({ sample.captureTimeNanoseconds > $0.sample.captureTimeNanoseconds }) ?? true,
@@ -762,8 +931,11 @@ final class StudioModel {
                         health.accept(packet, capturedHost: captured, now: now,
                             clock: .evaluate(lastAccepted: clockLastAccepted[nodeID], now: now))
                         nodeStatusHealth[nodeID] = health
-                    case .pose(let pose): recordPose(pose, from: nodeID)
+                    case .pose(let pose):
+                        guard deviceRegistry.devices.first(where: { $0.id == nodeID })?.role.allowsTracking == true else { return }
+                        recordPose(pose, from: nodeID)
                     case .diagnostic(let event):
+                        guard deviceRegistry.devices.first(where: { $0.id == nodeID })?.role.allowsTracking == true else { return }
                         guard captureQualityEvents[nodeID].map({ event.sequence > $0.sequence }) ?? true else { return }
                         captureQualityEvents[nodeID]=event
                         var reference=trackingReferences[nodeID] ?? TrackingReferenceState()
@@ -787,6 +959,8 @@ final class StudioModel {
                     nodeMotion.removeValue(forKey: nodeID)
                     nodeStatusHealth.removeValue(forKey: nodeID)
                     mediaControls.removeValue(forKey: nodeID); captureControlChannels.removeValue(forKey: nodeID)
+                    adaptiveControls.removeValue(forKey: nodeID); adaptiveLoads.removeValue(forKey: nodeID)
+                    adaptivePauseOwners.remove(nodeID); manualMediaOverrides.remove(nodeID)
                     let previous=captureQualityEvents[nodeID]
                     // No Node timestamp exists for a Host-observed disconnect.
                     captureQualityEvents[nodeID]=CaptureQualityEvent(sequence: previous?.sequence ?? 0,
@@ -794,6 +968,7 @@ final class StudioModel {
                         referenceSpaceRevision: previous?.referenceSpaceRevision ?? 0)
                     diagnosticEvents.observe(stream: .tracking, nodeID: nodeID, state: StreamQuality.lost.rawValue,
                         hostTime: DispatchTime.now().uptimeNanoseconds)
+                    recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds)
                     if selectedSourceID == nodeID { finishCameraRecording() }
                     realtimeCore.latestVideoFrame.endSession(sourceID: nodeID, sessionID: connectionID)
                     realtimeCore.detach(nodeID)
@@ -810,6 +985,7 @@ final class StudioModel {
     }
 
     func stopCaptureNodeHost() {
+        recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds, hostStopping: true)
         if let selectedSourceID, captureNodeSources[selectedSourceID] != nil { finishCameraRecording() }
         if let selectedSourceID, captureNodeSources[selectedSourceID] != nil {
             realtimeCore.latestVideoFrame.selectSource(nil)
@@ -821,6 +997,7 @@ final class StudioModel {
             deviceRegistry.updateState(for: id, to: .disconnected)
             diagnosticEvents.observe(stream: .clock, nodeID: id, state: ClockFreshness.unmeasured.rawValue, hostTime: now)
             diagnosticEvents.observe(stream: .tracking, nodeID: id, state: StreamQuality.lost.rawValue, hostTime: now)
+            diagnosticEvents.observe(stream: .thermal, nodeID: id, state: "unmeasured", hostTime: now)
         }
         captureNodeHost?.stop()
         captureNodeHost = nil
@@ -834,6 +1011,9 @@ final class StudioModel {
         nodeMotion.removeAll()
         nodeStatusHealth.removeAll(); nodeMonitoring.removeAll()
         mediaControls.removeAll(); captureControlChannels.removeAll()
+        adaptiveControls.removeAll(); adaptiveLoads.removeAll()
+        adaptivePauseOwners.removeAll(); manualMediaOverrides.removeAll()
+        adaptivePolicy = NodeVideoAdaptation()
         for (id, connectionID) in captureConnections {
             realtimeCore.latestVideoFrame.endSession(sourceID: id, sessionID: connectionID)
         }
@@ -891,6 +1071,11 @@ final class StudioModel {
                 uncertaintyMilliseconds: clockStatistics[id].map { ($0.roundTripNanoseconds / 2 + $0.jitterNanoseconds) / 1_000_000 })
         }
         if let health = realtimeCore.latestVideoFrame.recordingHealth {
+            diagnosticEvents.observe(stream: .recordingDrops, nodeID: selectedSourceID,
+                state: health.dropped > recordingDroppedFrames ? "recordingDrops" : "nominal", hostTime: now)
+            diagnosticEvents.observe(stream: .recordingStorage, nodeID: selectedSourceID,
+                state: health.lowStorage ? "recordingLowStorage" : health.writeDelayed ? "recordingWriteDelay" : "nominal",
+                hostTime: now)
             recordingDroppedFrames = health.dropped
             recordingWriteDelayed = health.writeDelayed
             recordingSecondsRemaining = health.secondsRemaining
@@ -902,6 +1087,8 @@ final class StudioModel {
         if realtimeCore.latestVideoFrame.recordingFailed { finishCameraRecording() }
         realtimeCore.metrics.sampleMemory()
         for id in Array(mediaControls.keys) { mediaControls[id]?.expire(now: now) }
+        updateAdaptiveVideo(now: now)
+        recordNodeBandwidth(now: now)
         nodeMonitoring = monitoringSnapshots(now: now)
         if let id = selectedTrackingNodeID {
             poseRejectedCount = poseMotionFilters[id]?.rejectedCount ?? 0
@@ -945,8 +1132,36 @@ final class StudioModel {
             diagnosticEvents.observe(stream: .clock, nodeID: id, state: clock.rawValue, hostTime: now)
             let quality = (poseHealth[id] ?? PoseHealth()).effectiveQuality(now: now, clock: clock,timeoutSeconds: qualityProfile.poseTimeoutSeconds)
             diagnosticEvents.observe(stream: .tracking, nodeID: id, state: quality.rawValue, hostTime: now)
+            let thermal = nodeStatusHealth[id]?.current(now: now, clock: clock)?.thermalState
+            diagnosticEvents.observe(stream: .thermal, nodeID: id, state: thermal?.rawValue ?? "unmeasured", hostTime: now)
         }
         flushDiagnosticsArchive()
+    }
+
+    private func recordNodeBandwidth(now: UInt64, hostStopping: Bool = false) {
+        guard isRecording else { return }
+        typealias Sample = CameraTakeRecorder.BandwidthHistory.Sample
+        let samples: [Sample] = deviceRegistry.devices
+            .filter { $0.role.allowsVideo && $0.descriptor.capabilities.contains(.video) && captureNodeSources[$0.id] != nil }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .map { device in
+                let id = device.id
+                let state: Sample.State
+                if hostStopping || captureConnections[id] == nil {
+                    state = .disconnected
+                } else {
+                    switch mediaControls[id]?.suspended {
+                    case true?: state = .paused
+                    case false?: state = .streaming
+                    case nil: state = .unknown
+                    }
+                }
+                let control = adaptiveControls[id]
+                return Sample(nodeID: id, name: captureNodeSources[id]?.descriptor.displayName ?? id.uuidString,
+                    state: state, quality: state != .disconnected && control?.isUncertain == false ? control?.quality : nil,
+                    megabitsPerSecond: state == .streaming ? adaptiveLoads[id]?.megabitsPerSecond : nil)
+            }
+        realtimeCore.latestVideoFrame.observeRecordingBandwidth(samples, now: now)
     }
 
     private func monitoringSnapshots(now: UInt64) -> [NodeMonitoringSnapshot] {
@@ -970,7 +1185,9 @@ final class StudioModel {
                 roundTripMilliseconds: clockStatistics[id].map { $0.roundTripNanoseconds / 1_000_000 },
                 jitterMilliseconds: clockStatistics[id].map { $0.jitterNanoseconds / 1_000_000 },
                 trackingReason: captureQualityEvents[id]?.reason.rawValue,
-                status: nodeStatusHealth[id]?.current(now: now, clock: clock), lensFrame: age.map { $0 <= 500 } == true ? video.lensFrame : nil, motion: motion, mediaControl: mediaControls[id])
+                status: nodeStatusHealth[id]?.current(now: now, clock: clock), lensFrame: age.map { $0 <= 500 } == true ? video.lensFrame : nil, motion: motion, mediaControl: mediaControls[id],
+                videoLoad: adaptiveLoads[id], videoQuality: adaptiveControls[id],
+                automaticallyPaused: adaptivePauseOwners.contains(id) && mediaControls[id]?.suspended == true)
         }
     }
 
@@ -1057,12 +1274,16 @@ final class StudioModel {
         )
     }
 
-    private func attachCaptureNode(hello: CaptureNodeHello, channel: CaptureSecureChannel) {
+    private func attachCaptureNode(hello: CaptureNodeHello, channel: CaptureSecureChannel,
+                                   initialQuality: CaptureVideoQuality?) {
         if selectedSourceID == hello.nodeID, captureConnections[hello.nodeID] != nil { finishCameraRecording() }
         nodeMotion.removeValue(forKey: hello.nodeID)
         nodeStatusHealth.removeValue(forKey: hello.nodeID)
         let connectionID=channel.connectionID
         mediaControls[hello.nodeID] = NodeMediaControl()
+        adaptiveControls[hello.nodeID] = initialQuality.map { NodeVideoQualityControl(initialQuality: $0) }
+        adaptiveLoads.removeValue(forKey: hello.nodeID)
+        adaptivePauseOwners.remove(hello.nodeID); manualMediaOverrides.remove(hello.nodeID)
         captureControlChannels[hello.nodeID] = channel
         captureConnections[hello.nodeID]=connectionID
         captureDepthBuffers.removeValue(forKey: hello.nodeID); captureQualityEvents.removeValue(forKey: hello.nodeID)
@@ -1082,7 +1303,9 @@ final class StudioModel {
         }
         do {
             try realtimeCore.attach(source)
-            deviceRegistry.register(source.descriptor, role: .primaryCamera)
+            let defaultRole: DeviceRole = deviceRegistry.devices.contains { $0.role == .primaryCamera && $0.canSelectVideo }
+                ? .secondaryCamera : .primaryCamera
+            deviceRegistry.register(source.descriptor, role: defaultRole)
             captureNodeSources[hello.nodeID] = source
         } catch {
             realtimeCore.latestVideoFrame.endSession(sourceID: hello.nodeID, sessionID: connectionID)
@@ -1104,9 +1327,11 @@ final class StudioModel {
             try? channel?.sendControl(CaptureMessageEnvelope(kind: .control,
                 payload: CaptureNodeControlCommand(action: .requestKeyFrame)))
         }
+        source.setVideoAllowedByRole(deviceRegistry.devices.first(where: { $0.id == hello.nodeID })?.role.allowsVideo == true)
         channel.onDepthPacket = { [weak self] packet in
             Task { @MainActor [weak self] in
-                guard let self, captureConnections[hello.nodeID] == connectionID,
+                guard let self, captureConnections[hello.nodeID] == connectionID, hello.capabilities.contains(.depth),
+                      deviceRegistry.devices.first(where: { $0.id == hello.nodeID })?.role.allowsVideo == true,
                       mediaControls[hello.nodeID]?.suspended != true,
                       let clock=clockStatistics[hello.nodeID],
                       ClockFreshness.evaluate(lastAccepted: clockLastAccepted[hello.nodeID], now: DispatchTime.now().uptimeNanoseconds) == .current else { return }
@@ -1130,7 +1355,7 @@ final class StudioModel {
         }
         startClockSync(for: hello.nodeID, channel: channel)
         deviceRegistry.updateState(for: hello.nodeID, to: .connected)
-        if selectedSourceID == nil { selectSource(hello.nodeID) }
+        if selectedSourceID == nil, let preferred = deviceRegistry.preferredVideoSource { selectSource(preferred) }
     }
 
     private static func streamQuality(for quality: CaptureTrackingQuality) -> StreamQuality {

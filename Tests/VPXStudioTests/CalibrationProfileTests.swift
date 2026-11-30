@@ -26,6 +26,29 @@ final class CalibrationProfileTests: XCTestCase {
         p.camera.source = .manufacturer; p.reprojectionRMSEPixels = 2.01
         XCTAssertEqual(issue(p), .residual)
     }
+    func testParameterEvidenceRejectsIncompleteEstimatedAndUncertainProfiles() throws {
+        typealias Evidence = CalibrationProfile.ParameterEvidence
+        var candidate = profile()
+        XCTAssertNil(issue(candidate)) // Existing profiles use the aggregate validation.
+        candidate.parameterEvidence = Evidence.Parameter.allCases.map {
+            Evidence(parameter: $0, source: .measured, uncertainty: $0.productionLimit)
+        }
+        try candidate.validate()
+        XCTAssertNil(issue(candidate))
+        let data = try JSONEncoder().encode(candidate)
+        XCTAssertEqual(try JSONDecoder().decode(CalibrationProfile.self, from: data), candidate)
+
+        candidate.parameterEvidence?.removeAll { $0.parameter == .stageRotationDegrees }
+        XCTAssertEqual(issue(candidate), .parameterEvidenceMissing)
+        candidate.parameterEvidence?.append(.init(parameter: .stageRotationDegrees, source: .estimated, uncertainty: 0.1))
+        XCTAssertEqual(issue(candidate), .parameterEstimated)
+        candidate.parameterEvidence?.removeAll { $0.parameter == .stageRotationDegrees }
+        candidate.parameterEvidence?.append(.init(parameter: .stageRotationDegrees, source: .measured, uncertainty: 0.51))
+        XCTAssertEqual(issue(candidate), .parameterUncertainty)
+        candidate.parameterEvidence?.append(.init(parameter: .distortionPixels, source: .measured, uncertainty: 0.3))
+        XCTAssertThrowsError(try candidate.validate())
+    }
+
     func testRejectsNonRigidTransformsAndMalformedEvidence() {
         var p = profile(); p.camera.worldFromCamera[0] = 2
         XCTAssertThrowsError(try p.validate())

@@ -65,7 +65,13 @@ public struct CaptureDepthPacket: Sendable, Equatable {
 public struct CaptureTelemetryOffer: Codable, Sendable {
     public let connectionID: UUID
     public let port: UInt16
-    public init(connectionID: UUID, port: UInt16) { self.connectionID=connectionID; self.port=port }
+    public let initialVideoQuality: CaptureVideoQuality?
+
+    public init(connectionID: UUID, port: UInt16, initialVideoQuality: CaptureVideoQuality? = nil) {
+        self.connectionID = connectionID
+        self.port = port
+        self.initialVideoQuality = initialVideoQuality
+    }
 }
 
 public struct CaptureMotionSample: Codable, Sendable, Equatable {

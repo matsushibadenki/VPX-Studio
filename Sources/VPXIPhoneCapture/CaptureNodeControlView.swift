@@ -123,8 +123,13 @@ public final class CaptureNodeSessionModel {
             batteryState: battery, thermalState: thermal, isCapturing: isCapturing))
     }
 
+    private let supportsExternalAdaptiveVideo: Bool
+    private var negotiatedVideoQuality = CaptureVideoQuality.standard
+
     public init(nodeID: UUID? = nil, displayName: String = UIDevice.current.name,
-                externalCapabilities: Set<CaptureNodeCapability>? = nil, sendDeviceMotion: Bool = false) {
+                externalCapabilities: Set<CaptureNodeCapability>? = nil, sendDeviceMotion: Bool = false,
+                supportsExternalAdaptiveVideo: Bool = false) {
+        self.supportsExternalAdaptiveVideo = supportsExternalAdaptiveVideo
         let motion = sendDeviceMotion && externalCapabilities != nil ? CMMotionManager() : nil
         motionManager = motion?.isDeviceMotionAvailable == true ? motion : nil
         self.externalCapabilities = externalCapabilities?.union(motion?.isDeviceMotionAvailable != true ? [.video, .timeSync] : [.video, .timeSync, .imu])
@@ -212,6 +217,7 @@ public final class CaptureNodeSessionModel {
         }
 
         stopCapture(); stopStatusMonitoring()
+        negotiatedVideoQuality = .standard
         transport.setTelemetry(nil); telemetryReady=false
         channel?.cancel()
         let channel = CaptureSecureChannel(endpoint: host.endpoint, credential: credential)
@@ -249,6 +255,20 @@ public final class CaptureNodeSessionModel {
                 return
             }
             if envelope.kind == .control,
+               let command = try? envelope.decodePayload(CaptureNodeControlCommand.self),
+               command.action == .setVideoProfile, let quality = command.videoQuality {
+                Task { @MainActor [weak self, weak channel] in
+                    guard let self, let channel, self.channel === channel else { return }
+                    let accepted = externalCapabilities == nil ? coordinator.setVideoQuality(quality)
+                        : externalVideoInput?.setVideoQuality(quality) == true
+                    if accepted { negotiatedVideoQuality = quality }
+                    let result = CaptureMediaControlResult(commandID: command.commandID,
+                        suspended: false, videoQuality: quality, accepted: accepted)
+                    try? channel.sendControl(CaptureMessageEnvelope(kind: .mediaControlResult, payload: result))
+                }
+                return
+            }
+            if envelope.kind == .control,
                let command=try? envelope.decodePayload(CaptureNodeControlCommand.self), command.action == .requestKeyFrame {
                 Task { @MainActor [weak self, weak channel] in
                     guard let self, let channel, self.channel === channel else { return }
@@ -260,6 +280,7 @@ public final class CaptureNodeSessionModel {
                   let offer=try? envelope.decodePayload(CaptureTelemetryOffer.self) else { return }
             Task { @MainActor [weak self, weak channel] in
                 guard let self, let channel, self.channel === channel, let host=channel.remoteHost, offer.port != 0 else { return }
+                if !telemetryReady { negotiatedVideoQuality = offer.initialVideoQuality ?? .standard }
                 let udp=CaptureDatagramChannel(host: host, port: offer.port, credential: credential,
                     nodeID: nodeID, connectionID: offer.connectionID, queue: networkQueue)
                 udp.onFailure = { [weak self, weak channel] error in
@@ -300,6 +321,7 @@ public final class CaptureNodeSessionModel {
             guard granted else { errorMessage=permissionText; return }
             do {
                 try coordinator.startHEVCEncoding()
+                _ = coordinator.setVideoQuality(negotiatedVideoQuality)
                 coordinator.start(enableDepth: enableDepth && supportsDepth, enableTracking: enableTracking)
                 isCapturing=true; status = .capturing
             } catch { fail(error) }
@@ -329,6 +351,7 @@ public final class CaptureNodeSessionModel {
                 fail(error)
             }
         })
+        _ = input.setVideoQuality(negotiatedVideoQuality)
         externalVideoInput = input
         return input
     }
@@ -418,7 +441,7 @@ public final class CaptureNodeSessionModel {
                 let hello = CaptureNodeHello(
                     nodeID: nodeID,
                     displayName: displayName,
-                    capabilities: capabilities
+                    capabilities: capabilities, supportsAdaptiveVideo: externalCapabilities == nil || supportsExternalAdaptiveVideo
                 )
                 try channel.sendControl(CaptureMessageEnvelope(kind: .hello, payload: hello))
                 status = .connected

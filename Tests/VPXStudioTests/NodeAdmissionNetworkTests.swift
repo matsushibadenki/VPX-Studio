@@ -10,6 +10,46 @@ private final class AdmissionNetworkState: @unchecked Sendable {
 }
 
 final class NodeAdmissionNetworkTests: XCTestCase {
+    @MainActor func testAuthenticatedHostOffersFittingVideoQuality() async throws {
+        let queue = DispatchQueue(label: "vpx.test.admission-quality")
+        let state = AdmissionNetworkState()
+        let credential = try CapturePairingCredential.create()
+        let budget = NodeAdmissionPolicy.Budget(bandwidthMbps: 12, sampledAt: DispatchTime.now().uptimeNanoseconds,
+                                                loadsByConnection: [:])
+        let host = CaptureNodeBonjourHost(credential: credential, queue: queue, budget: budget)
+        let ready = expectation(description: "Host ready")
+        let admitted = expectation(description: "Adaptive Node admitted")
+        let offered = expectation(description: "Adaptive Node receives initial video quality")
+        host.onReady = { port in state.port = port; ready.fulfill() }
+        host.onHello = { _, _, quality in
+            XCTAssertEqual(quality, .reduced)
+            admitted.fulfill()
+        }
+        try host.start(port: .any)
+        defer { host.stop() }
+        await fulfillment(of: [ready], timeout: 5)
+        let port = try queue.sync { try XCTUnwrap(state.port) }
+        let client = CaptureSecureChannel(host: "127.0.0.1", port: port, credential: credential)
+        defer { client.cancel() }
+        let hello = CaptureNodeHello(nodeID: UUID(), displayName: "Adaptive Node", capabilities: [.video],
+                                     supportsAdaptiveVideo: true)
+        client.onStateChanged = { [weak client] state in
+            guard state == .ready else { return }
+            do { try client?.sendControl(CaptureMessageEnvelope(kind: .hello, payload: hello)) }
+            catch { XCTFail(error.localizedDescription) }
+        }
+        client.onControlPacket = { envelope in
+            guard envelope.kind == .telemetryOffer else { return }
+            do {
+                let offer = try envelope.decodePayload(CaptureTelemetryOffer.self)
+                XCTAssertEqual(offer.initialVideoQuality, .reduced)
+            } catch { XCTFail(error.localizedDescription) }
+            offered.fulfill()
+        }
+        client.start(on: queue)
+        await fulfillment(of: [admitted, offered], timeout: 5)
+    }
+
     @MainActor func testAuthenticatedHostRejectsOverflowThenReleasesSlotOnDisconnect() async throws {
         let queue = DispatchQueue(label: "vpx.test.admission")
         let state = AdmissionNetworkState()
@@ -21,7 +61,7 @@ final class NodeAdmissionNetworkTests: XCTestCase {
         let disconnected = expectation(description: "First Node released")
         let recovered = expectation(description: "New Node admitted after release")
         host.onReady = { port in state.port = port; ready.fulfill() }
-        host.onHello = { _, _ in
+        host.onHello = { _, _, _ in
             state.accepted += 1
             if state.accepted == 1 { first.fulfill() } else { recovered.fulfill() }
         }

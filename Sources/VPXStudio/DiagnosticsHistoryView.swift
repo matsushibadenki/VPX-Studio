@@ -111,21 +111,37 @@ struct DiagnosticsHistoryView: View {
         case .tracking: .tracking
         case .gpu: .gpuFrameTime
         case .protection: .outputProtection
+        case .nodeRole: .nodeRole
+        case .videoQuality: .adaptiveVideoQuality
+        case .recordingDrops: .recordingDrops
+        case .recordingStorage: .recordingStorage
+        case .thermal: .nodeThermal
         }
         return localization.text(key)
     }
 
     private func stateText(_ state: String) -> String {
+        if let role = DeviceRole(rawValue: state) { return localization.text(role.localizationKey) }
         if let protection = OutputProtection(rawValue: state) { return localization.text(protection.localizationKey) }
         let key: LocalizationKey? = switch state {
         case "active", "nominal": .stateCurrent
         case "stale": .stateStale
         case "missing": .noInput
-        case "unmeasured": .stateUnmeasured
+        case "unmeasured", "unknown": .stateUnmeasured
         case "current": .stateCurrent
         case "lost": .stateLost
         case "degraded": .stateDegraded
         case "estimated": .stateEstimated
+        case "fair": .nodeThermalFair
+        case "serious": .nodeThermalSerious
+        case "critical": .nodeThermalCritical
+        case "standard": .adaptiveVideoStandard
+        case "reduced": .adaptiveVideoReduced
+        case "minimum": .adaptiveVideoMinimum
+        case "adaptivePaused": .nodeMediaPaused
+        case "recordingDrops": .recordingDrops
+        case "recordingLowStorage": .recordingLowStorage
+        case "recordingWriteDelay": .recordingWriteDelay
         default: nil
         }
         return key.map { localization.text($0) } ?? state

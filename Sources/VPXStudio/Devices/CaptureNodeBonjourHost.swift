@@ -10,7 +10,7 @@ import VPXCaptureProtocol
 final class CaptureNodeBonjourHost: @unchecked Sendable {
     static let serviceType = "_vpxcapture._tcp"
 
-    var onHello: ((CaptureNodeHello, CaptureSecureChannel) -> Void)?
+    var onHello: ((CaptureNodeHello, CaptureSecureChannel, CaptureVideoQuality?) -> Void)?
     var onFailure: ((Error) -> Void)?
     var onTelemetry: ((UUID, UUID, CaptureTelemetryPayload) -> Void)?
     var onDisconnected: ((UUID, UUID) -> Void)?
@@ -31,11 +31,13 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
     init(
         credential: CapturePairingCredential,
         queue: DispatchQueue = DispatchQueue(label: "com.vpxstudio.capture-host"),
-        limits: NodeAdmissionPolicy.Limits = .standard
+        limits: NodeAdmissionPolicy.Limits = .standard,
+        budget: NodeAdmissionPolicy.Budget? = nil
     ) {
         self.credential = credential
         self.queue = queue
         admission = NodeAdmissionPolicy(limits: limits)
+        admission.budget = budget
     }
 
     func start(port: NWEndpoint.Port? = nil) throws {
@@ -46,7 +48,8 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
             for (nodeID, id) in nodes { if let channel=channels[id] { offer(nodeID, channel: channel) } }
         }
         datagrams.onAuthenticatedDatagram = { [weak self] envelope in
-            guard let self, nodes[envelope.nodeID] == envelope.connectionID else { return }
+            guard let self, admission.permits(envelope.payload, nodeID: envelope.nodeID,
+                                               connectionID: envelope.connectionID) else { return }
             onTelemetry?(envelope.nodeID, envelope.connectionID, envelope.payload)
         }
         datagrams.onFailure = { [weak self] error in self?.onFailure?(error) }
@@ -70,6 +73,10 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
         }
         self.listener = listener
         listener.start(queue: queue)
+    }
+
+    func updateAdmissionBudget(_ budget: NodeAdmissionPolicy.Budget?) {
+        queue.async { [weak self] in self?.admission.budget = budget }
     }
 
     func stop() {
@@ -101,7 +108,10 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
             if envelope.kind == .qualityEvent,
                let nodeID=nodes.first(where: { $0.value == channel.connectionID })?.key,
                let event=try? envelope.decodePayload(CaptureQualityEvent.self) {
-                onTelemetry?(nodeID, channel.connectionID, .diagnostic(event)); return
+                if admission.permits(.diagnostic(event), nodeID: nodeID, connectionID: channel.connectionID) {
+                    onTelemetry?(nodeID, channel.connectionID, .diagnostic(event))
+                }
+                return
             }
             guard envelope.kind == .hello,
                   let hello = try? envelope.decodePayload(CaptureNodeHello.self),
@@ -115,7 +125,7 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
             if let old=nodes[hello.nodeID], old != channel.connectionID { channels[old]?.cancel() }
             nodes[hello.nodeID]=channel.connectionID
             offer(hello.nodeID, channel: channel)
-            onHello?(hello, channel)
+            onHello?(hello, channel, admission.initialVideoQuality(for: hello.nodeID, connectionID: channel.connectionID))
         }
         channel.onStateChanged = { [weak self, weak channel] state in
             guard let self, let channel else { return }
@@ -132,7 +142,8 @@ final class CaptureNodeBonjourHost: @unchecked Sendable {
         guard let telemetryPort else { return }
         datagrams?.bind(nodeID: nodeID, connectionID: channel.connectionID)
         do { try channel.sendControl(CaptureMessageEnvelope(kind: .telemetryOffer,
-            payload: CaptureTelemetryOffer(connectionID: channel.connectionID, port: telemetryPort))) }
+            payload: CaptureTelemetryOffer(connectionID: channel.connectionID, port: telemetryPort,
+                initialVideoQuality: admission.initialVideoQuality(for: nodeID, connectionID: channel.connectionID)))) }
         catch { onFailure?(error) }
     }
     private func remove(_ channel: CaptureSecureChannel) {

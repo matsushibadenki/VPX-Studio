@@ -25,8 +25,11 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
     private var receivedTimes: [UInt64: Double] = [:]
     private var awaitingKeyFrame = true
     private var monitoring = NodeVideoMonitoring()
+    private var loadMeter = NodeVideoLoadMeter()
+    private(set) var supportsAdaptiveVideo: Bool
     private var stopped = false
     private var mediaSuspended = false
+    private var videoAllowedByRole = true
     private var mediaGeneration = UUID()
 
     func setMediaSuspended(_ suspended: Bool) {
@@ -34,12 +37,32 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
             mediaSuspended = suspended; mediaGeneration = UUID()
             jitterBuffer = CaptureVideoJitterBuffer(); receivedTimes.removeAll()
             awaitingKeyFrame = true; monitoring = NodeVideoMonitoring()
+            loadMeter = NodeVideoLoadMeter()
         }
+    }
+
+    func setVideoAllowedByRole(_ allowed: Bool) {
+        let requestKeyFrame = bufferLock.withLock {
+            guard videoAllowedByRole != allowed else { return false }
+            videoAllowedByRole = allowed
+            mediaGeneration = UUID()
+            jitterBuffer = CaptureVideoJitterBuffer()
+            receivedTimes.removeAll()
+            awaitingKeyFrame = true
+            monitoring = NodeVideoMonitoring()
+            return allowed && !mediaSuspended && !stopped
+        }
+        if requestKeyFrame { onKeyFrameNeeded?() }
+    }
+
+    func loadSnapshot(now: UInt64) -> NodeVideoLoad? {
+        bufferLock.withLock { loadMeter.sample(now: now) }
     }
 
     func monitoringSnapshot() -> NodeVideoMonitoring { bufferLock.withLock { monitoring } }
 
     init(hello: CaptureNodeHello) {
+        supportsAdaptiveVideo = hello.supportsAdaptiveVideo == true
         descriptor = DeviceDescriptor(
             id: hello.nodeID,
             displayName: hello.displayName,
@@ -72,12 +95,23 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
     func receive(_ encodedFrame: CaptureEncodedVideoFrame) throws {
         var requestKeyFrame=false
         let readyFrames = bufferLock.withLock { () -> [(CaptureEncodedVideoFrame, FrameTelemetry)] in
-            guard !stopped, !mediaSuspended else { return [] }
+            guard !stopped, videoAllowedByRole, !mediaSuspended else { return [] }
+            let arrival = DispatchTime.now().uptimeNanoseconds
+            let clock = ClockFreshness.evaluate(lastAccepted: clockLastAcceptedNanoseconds, now: arrival)
+            let transportMilliseconds: Double?
+            if clock == .current, let stamp = encodedFrame.header.encodeCompletedNanoseconds,
+               let hostTime = HostClockMapping.hostTime(nodeNanoseconds: stamp, offset: nodeClockOffsetNanoseconds,
+                   driftPPM: clockDriftPartsPerMillion, referenceHost: clockReferenceHostNanoseconds),
+               hostTime <= Double(arrival) {
+                transportMilliseconds = (Double(arrival) - hostTime) / 1_000_000
+            } else {
+                transportMilliseconds = nil
+            }
+            loadMeter.observeVideo(bytes: encodedFrame.encodedData.count, now: arrival, transportMilliseconds: transportMilliseconds)
             let received = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
             receivedTimes[encodedFrame.header.sequence] = received
             if receivedTimes.count > 64, let oldest = receivedTimes.keys.min() { receivedTimes.removeValue(forKey: oldest) }
-            guard ClockFreshness.evaluate(lastAccepted: clockLastAcceptedNanoseconds,
-                                          now: DispatchTime.now().uptimeNanoseconds) == .current else {
+            guard clock == .current else {
                 jitterBuffer = CaptureVideoJitterBuffer()
                 // Keep HEVC reference frames up to date while suppressing output.
                 receivedTimes.removeAll()
@@ -116,7 +150,7 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
         if requestKeyFrame { onKeyFrameNeeded?() }
         for (frame, telemetry) in readyFrames {
             try decoderLock.withLock {
-                guard bufferLock.withLock({ !stopped }) else { return }
+                guard bufferLock.withLock({ !stopped && videoAllowedByRole && !mediaSuspended }) else { return }
                 try decoder.decode(frame, telemetry: telemetry)
             }
         }
@@ -163,7 +197,7 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
     private func publish(header: CaptureVideoFrameHeader, pixelBuffer: CVPixelBuffer, telemetry: FrameTelemetry) {
         guard hasCurrentClock(at: DispatchTime.now().uptimeNanoseconds) else { return }
         let now=CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
-        guard let captured=telemetry.captured, now-captured >= -0.05, now-captured <= 0.5 else { return }
+        guard let captured=telemetry.captured else { return }
         let captureTime = CMTime(
             value: Int64(clamping: header.captureTimeNanoseconds),
             timescale: 1_000_000_000
@@ -171,9 +205,12 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
         let hostReceiveTime = CMClockGetTime(CMClockGetHostTimeClock())
         bufferLock.lock()
         defer { bufferLock.unlock() }
-        guard !stopped, !mediaSuspended, telemetry.sourceGeneration == mediaGeneration else { return }
+        guard !stopped, videoAllowedByRole, !mediaSuspended, telemetry.sourceGeneration == mediaGeneration else { return }
+        let decodeTime = FrameTelemetry.milliseconds(from: telemetry.decodeStarted, to: telemetry.decodeCompleted)
+        loadMeter.observeDecode(milliseconds: decodeTime)
+        guard now-captured >= -0.05, now-captured <= 0.5 else { return }
         monitoring = NodeVideoMonitoring(captured: captured, decoded: telemetry.decodeCompleted,
-            decodeMilliseconds: FrameTelemetry.milliseconds(from: telemetry.decodeStarted, to: telemetry.decodeCompleted),
+            decodeMilliseconds: decodeTime,
             lensFrame: header.cameraMetadata.map {
                 NodeLensFrame(sequence: header.sequence, captureNodeNanoseconds: header.captureTimeNanoseconds,
                     captureHostSeconds: captured, metadata: $0)
@@ -202,6 +239,8 @@ final class CaptureNodeHEVCVideoSource: VideoSource {
         if captureCapabilities.contains(.pose) { capabilities.insert(.pose) }
         if captureCapabilities.contains(.depth) { capabilities.insert(.depth) }
         if captureCapabilities.contains(.lensMetadata) { capabilities.insert(.lens) }
+        if captureCapabilities.contains(.imu) { capabilities.insert(.imu) }
+        if captureCapabilities.contains(.timeSync) { capabilities.insert(.timeSync) }
         return capabilities
     }
 }

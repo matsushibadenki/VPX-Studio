@@ -3,7 +3,7 @@ import Metal
 
 /// Point-in-time measurements; not an end-to-end latency benchmark.
 struct DiagnosticsReport: Codable {
-    static let currentSchemaVersion = 16
+    static let currentSchemaVersion = 18
     let schemaVersion: Int
     let capturedAt: Date
     let configuration: ProjectConfiguration

@@ -8,6 +8,23 @@ enum DeviceRole: String, CaseIterable, Identifiable {
     case monitorOnly
 
     var id: String { rawValue }
+    var allowsVideo: Bool { self == .primaryCamera || self == .secondaryCamera }
+    var allowsTracking: Bool { self != .monitorOnly }
+
+    func supports(_ capabilities: Set<DeviceCapability>) -> Bool {
+        if allowsVideo { return capabilities.contains(.video) }
+        if self == .trackerOnly { return capabilities.contains(.pose) }
+        return true
+    }
+
+    var localizationKey: LocalizationKey {
+        switch self {
+        case .primaryCamera: .primaryCamera
+        case .secondaryCamera: .secondaryCamera
+        case .trackerOnly: .trackerOnly
+        case .monitorOnly: .monitorOnly
+        }
+    }
 }
 
 enum DeviceConnectionState: Equatable {
@@ -23,6 +40,7 @@ struct RegisteredDevice: Identifiable {
     var state: DeviceConnectionState
 
     var id: UUID { descriptor.id }
+    var canSelectVideo: Bool { state == .connected && role.allowsVideo && descriptor.capabilities.contains(.video) }
 }
 
 /// Main-actor registry for all local, iPhone, and professional-device adapters.
@@ -32,18 +50,34 @@ final class DeviceRegistry {
     private(set) var devices: [RegisteredDevice] = []
 
     func register(_ descriptor: DeviceDescriptor, role: DeviceRole) {
+        let supportedRole = role.supports(descriptor.capabilities) ? role :
+            descriptor.capabilities.contains(.pose) ? .trackerOnly : .monitorOnly
         if let index=devices.firstIndex(where: { $0.id == descriptor.id }) {
             let previous=devices[index]
-            devices[index]=RegisteredDevice(descriptor: descriptor, role: previous.role, state: previous.state)
+            devices[index]=RegisteredDevice(descriptor: descriptor, role: previous.role.supports(descriptor.capabilities) ? previous.role : supportedRole, state: previous.state)
             return
         }
         devices.append(
             RegisteredDevice(
                 descriptor: descriptor,
-                role: role,
+                role: supportedRole,
                 state: .connecting
             )
         )
+    }
+
+    @discardableResult
+    func setRole(_ role: DeviceRole, for id: UUID) -> Bool {
+        guard let index = devices.firstIndex(where: { $0.id == id }),
+              role.supports(devices[index].descriptor.capabilities),
+              role != devices[index].role else { return false }
+        devices[index].role = role
+        return true
+    }
+
+    var preferredVideoSource: UUID? {
+        devices.first { $0.canSelectVideo && $0.role == .primaryCamera }?.id ??
+        devices.first(where: \.canSelectVideo)?.id
     }
 
     func updateState(for id: UUID, to state: DeviceConnectionState) {

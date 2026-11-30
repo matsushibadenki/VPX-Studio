@@ -6,7 +6,7 @@ enum LocalizationKey: String {
     case calibrationLensMetadataUnavailable, calibrationCapturedLensMismatch
     case takeIndexedFrame, takeFrameIndexError
     case restoreTakeScene, restoreTakeCalibration, takeAssetRestoreFailed
-    case recordingLowStorage, recordingDrops, recordingWriteDelay, recordingRemaining
+    case recordingStorage, recordingLowStorage, recordingDrops, recordingWriteDelay, recordingRemaining
     case recordComposite10Bit
     case recordCamera10Bit
     case recordCompositeAudio
@@ -24,7 +24,8 @@ enum LocalizationKey: String {
     case takeIntegrity, openTake, recheckTake, takeChecking, takeReadFailed, takeIntegrityFailed
     case takeVerified, takeUnverified, takeMissing, takeModified, takeUnreadable
     case takeAssetRole, takeAssetPath, takeAssetStatus, takeCamera, takeAudio
-    case pauseNodeMedia, resumeNodeMedia, nodeMediaPending, nodeMediaFailed, nodeMediaPaused
+    case nodeMediaProductionBlocked, pauseNodeMedia, resumeNodeMedia, nodeMediaPending, nodeMediaFailed, nodeMediaPaused
+    case admissionBandwidthBudget, admissionDecoderBudget, admissionTransportBacklog
     case admissionLimits, admissionNodeLimit, admissionVideoLimit, admissionIdentityChanged, admissionCapabilitiesChanged
     case nodeMonitor, nodeFrameAge, nodeBattery, nodeThermal, nodeCapture, nodeSending, nodeIdle
     case nodeThermalNominal, nodeThermalFair, nodeThermalSerious, nodeThermalCritical
@@ -33,6 +34,7 @@ enum LocalizationKey: String {
     case checkerboardIntrinsicsExpired
     case solveCheckerboard, checkerboardHelp, checkerboardSolving, checkerboardInvalid, checkerboardIntrinsicsMismatch, checkerboardDegenerate, checkerboardResidualRejected, checkerboardMaximumResidual, checkerboardMeasured
     case takeExportSyncedMovie, takeExportSyncedMovieFailed
+    case takeExportRecomposition, takeExportRecompositionHelp, takeCancelRecompositionExport
     case takePreviewRecomposition, takePreviewRecompositionHelp, takeRecompositionFailed
     case takeOriginalFrames
     case takeRecompositionAssets, takeRecompositionAssetsHelp
@@ -56,6 +58,7 @@ enum LocalizationKey: String {
     case registerStage, registerStageHelp, stageRegistrationMissing, saveCalibration, stageAnchoredAt
     case poseRejected, poseMalformed, poseUnavailable, poseReordered, poseMotionRejected, poseReacquiring
     case copyCameraID
+    case calibrationParameterEvidenceMissing, calibrationParameterEstimated, calibrationParameterUncertainty
     case calibrationReady, calibrationMissing, calibrationEstimated, calibrationExpired, calibrationFuture, calibrationResidual, calibrationCameraMismatch, calibrationFormatMismatch, calibrationReferenceChanged, calibrationRMSE, calibrationValidated
     case depthConfidence, clockUncertainty, trackingReason
     case qualityNormal, qualityInitializing, qualityExcessiveMotion, qualityInsufficientFeatures, qualityRelocalizing, qualityInterrupted, qualityInterruptionEnded, qualityFailed, qualityDisconnected, qualityMotionUnavailable
@@ -78,6 +81,10 @@ enum LocalizationKey: String {
     case mode, stop, sources, iphoneCaptureNode, professionalVideoInput, externalTracking
     case connectLocalCamera, chromaKey, monitor, renderer, tracking, frameRate, latency, gpuFrameTime, droppedFrames, focalLength, inputColor, radialDistortion, videoProfile, stageSpace, clockOffset, networkRTT, networkJitter, clockDrift
     case ready, recording, metalFrameGraph, greenThreshold, edgeSoftness
+    case takeBandwidthHistory, takeBandwidthOmitted, takeBandwidthStreaming
+    case adaptiveVideo, adaptiveBandwidthBudget, adaptiveVideoRate, adaptiveDecodeWork, adaptiveVideoQuality
+    case adaptiveProductionBlocked, adaptiveVideoStandard, adaptiveVideoReduced, adaptiveVideoMinimum, adaptiveVideoUnavailable
+    case nodeRole, secondaryCamera, trackerOnly, monitorOnly
     case language, appearance, system, light, dark, noInput, noConnectedDevices, connecting, connected, disconnected, primaryCamera
     case startIPhonePairing, pairIPhone, scanQRCode, verificationCode, pairingInstructions, stopPairing
     case preparingMetalRenderer, metalPreviewActive, previewStopped, cameraAccessNotGranted, liveCameraPreviewActive

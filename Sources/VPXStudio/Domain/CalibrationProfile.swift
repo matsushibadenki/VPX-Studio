@@ -21,8 +21,36 @@ struct CalibrationProfile: Codable, Equatable, Sendable {
     var intrinsicsMeasurement: CheckerboardIntrinsicsMeasurement?
     var checkerboardMeasurement: CheckerboardMeasurement?
 
+    var parameterEvidence: [ParameterEvidence]?
+
+    struct ParameterEvidence: Codable, Equatable, Sendable {
+        enum Parameter: String, Codable, CaseIterable, Sendable {
+            case focalLengthPixels, principalPointPixels, distortionPixels
+            case stageTranslationMeters, stageRotationDegrees, breathingMillimeters
+
+            var productionLimit: Double {
+                switch self {
+                case .focalLengthPixels, .principalPointPixels, .distortionPixels: 2
+                case .stageTranslationMeters: 0.02
+                case .stageRotationDegrees: 0.5
+                case .breathingMillimeters: 1
+                }
+            }
+        }
+
+        let parameter: Parameter
+        let source: CameraCalibration.Source
+        let uncertainty: Double
+    }
+
     func validate() throws {
         try camera.validate()
+        if let parameterEvidence {
+            guard Set(parameterEvidence.map(\.parameter)).count == parameterEvidence.count,
+                  parameterEvidence.allSatisfy({ $0.uncertainty.isFinite && $0.uncertainty >= 0 }) else {
+                throw StudioAssetError.invalid("calibration parameter evidence")
+            }
+        }
         if let lens = capturedLens {
             let values = [lens.focalLengthMillimeters, lens.fNumber, lens.digitalZoomRatio].compactMap { $0 }
             guard lens.model.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 128 }) ?? true,
@@ -92,7 +120,7 @@ struct CalibrationProfile: Codable, Equatable, Sendable {
         }
     }
 
-    enum Issue: String, Codable { case missing, estimated, expired, future, residual, cameraMismatch, formatMismatch, referenceChanged, stageRegistrationMissing, extrinsicsMissing, lensConfigurationMismatch, lensMetadataUnavailable, capturedLensMismatch }
+    enum Issue: String, Codable { case missing, estimated, parameterEvidenceMissing, parameterEstimated, parameterUncertainty, expired, future, residual, cameraMismatch, formatMismatch, referenceChanged, stageRegistrationMissing, extrinsicsMissing, lensConfigurationMismatch, lensMetadataUnavailable, capturedLensMismatch }
 
     func issue(now: Date, sourceID: UUID?, width: Int?, height: Int?, referenceChanged: Bool,
                focusDistanceMeters: Float? = nil, focalLengthMillimeters: Float? = nil, capturedLens liveLens: CaptureLensMetadata? = nil) -> Issue? {
@@ -117,6 +145,18 @@ struct CalibrationProfile: Codable, Equatable, Sendable {
             if let issue = Self.compareLens(expected: expected, observed: liveLens) { return issue }
         }
         if intrinsicsMeasurement != nil && checkerboardMeasurement == nil { return .extrinsicsMissing }
+        if let parameterEvidence {
+            let required = ParameterEvidence.Parameter.allCases.filter {
+                $0 != .breathingMillimeters || !camera.breathing.isEmpty
+            }
+            for parameter in required {
+                guard let evidence = parameterEvidence.first(where: { $0.parameter == parameter }) else {
+                    return .parameterEvidenceMissing
+                }
+                if evidence.source == .estimated { return .parameterEstimated }
+                if evidence.uncertainty > parameter.productionLimit { return .parameterUncertainty }
+            }
+        }
         return nil
     }
 
@@ -174,6 +214,9 @@ extension CalibrationProfile.Issue {
         switch self {
         case .missing: .calibrationMissing
         case .estimated: .calibrationEstimated
+        case .parameterEvidenceMissing: .calibrationParameterEvidenceMissing
+        case .parameterEstimated: .calibrationParameterEstimated
+        case .parameterUncertainty: .calibrationParameterUncertainty
         case .expired: .calibrationExpired
         case .future: .calibrationFuture
         case .residual: .calibrationResidual

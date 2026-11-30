@@ -3,6 +3,22 @@ import VPXCaptureProtocol
 @testable import VPXStudio
 
 final class NodeMediaControlTests: XCTestCase {
+    func testProductionRequiresAnAcknowledgedActiveMediaState() throws {
+        var control = NodeMediaControl()
+        XCTAssertTrue(control.readyForProduction)
+        let pause = try XCTUnwrap(control.request(suspend: true, now: 1))
+        XCTAssertFalse(control.readyForProduction)
+        XCTAssertTrue(control.complete(.init(commandID: pause.commandID, suspended: true)))
+        XCTAssertFalse(control.readyForProduction)
+        let resume = try XCTUnwrap(control.request(suspend: false, now: 2))
+        XCTAssertFalse(control.readyForProduction)
+        XCTAssertTrue(control.complete(.init(commandID: resume.commandID, suspended: false)))
+        XCTAssertTrue(control.readyForProduction)
+        _ = control.request(suspend: true, now: 3)
+        control.expire(now: 3_000_000_003)
+        XCTAssertFalse(control.readyForProduction)
+    }
+
     func testPauseSuppressesMediaAndResumeAcknowledgementPrecedesNewMedia() throws {
         let gate = CaptureMediaTransmissionGate()
         let pause = CaptureNodeControlCommand(action: .suspendMedia)

@@ -77,7 +77,7 @@ struct StudioView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .help(localization.text(studio.calibrationIssue?.localizationKey ?? .calibrationReady))
+            .help(localization.text(studio.productionBlockerKey ?? .calibrationReady))
             Spacer(minLength: 16)
             Button { initialTakeDirectory = nil; showsTakeReview = true } label: { Image(systemName: "checkmark.shield") }
                 .help(localization.text(.takeIntegrity)).accessibilityLabel(localization.text(.takeIntegrity))
@@ -194,7 +194,7 @@ struct StudioView: View {
                     }
                     }
                     .buttonStyle(.plain)
-                    .disabled(device.state != .connected || !device.descriptor.capabilities.contains(.video))
+                    .disabled(!device.canSelectVideo || isProduction)
                     .accessibilityAddTraits(studio.selectedSourceID == device.id ? .isSelected : [])
                 }
             }
@@ -584,7 +584,8 @@ struct StudioView: View {
     private func chooseAsset(isScene: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = isScene ? [.json,UTType(filenameExtension: "gltf") ?? .json] : [.json]
+        panel.allowedContentTypes = isScene ? [.json,UTType(filenameExtension: "gltf") ?? .json,
+                                                UTType(filenameExtension: "glb") ?? .data] : [.json]
         panel.allowsOtherFileTypes = isScene
         panel.title = localization.text(isScene ? .loadScene : .loadCalibration)
         panel.begin { response in

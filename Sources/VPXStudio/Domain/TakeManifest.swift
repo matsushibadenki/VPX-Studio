@@ -138,6 +138,32 @@ struct TakeManifest: Codable, Equatable, Sendable {
         return data
     }
 
+    func copyVerifiedAsset(relativePath: String, role: Asset.Role, in directory: URL, to destination: URL) throws {
+        try validate()
+        guard let asset = assets.first(where: { $0.relativePath == relativePath && $0.role == role }) else {
+            throw PlaybackError.unsupportedRole
+        }
+        guard let expected = asset.sha256 else { throw PlaybackError.unverified }
+        let source = try Self.resolveAsset(asset, in: directory)
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        var hasher = SHA256()
+        while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
+            try Task.checkCancellation()
+            hasher.update(data: chunk)
+            try output.write(contentsOf: chunk)
+        }
+        try output.close()
+        guard hasher.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+            throw PlaybackError.modified
+        }
+    }
+
     /// Call off the realtime/UI thread after recording has closed its files.
     /// The manifest is updated only if every asset can be hashed successfully.
     mutating func sealAssets(in directory: URL) throws {

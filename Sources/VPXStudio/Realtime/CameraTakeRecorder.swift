@@ -5,6 +5,8 @@ import VideoToolbox
 /// One recording owns one writer. Capture callbacks never wait for disk or encoding.
 final class CameraTakeRecorder: @unchecked Sendable {
     enum Failure: Error { case insufficientStorage, requires10BitInput, invalid10BitOutput, noAudio, noFrames, writerFailed, formatChanged, destinationExists }
+    typealias BandwidthHistory = TakeProvenance.Recording.BandwidthHistory
+
     struct Statistics: Codable, Sendable {
         let sourceID: UUID
         var frames = 0
@@ -19,6 +21,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
         var inputSequenceGaps: UInt64?
         var clock: TakeProvenance.Recording.ClockCoverage?
         var localInputLoss: TakeProvenance.Recording.LocalInputLoss?
+        var bandwidthHistory: BandwidthHistory?
     }
 
     private var lutUsage: [CompositeLUT.Usage] = []
@@ -42,6 +45,9 @@ final class CameraTakeRecorder: @unchecked Sendable {
     private var inputSequenceGaps: UInt64?
     private var clockCoverage: TakeProvenance.Recording.ClockCoverage?
     private var localInputLoss: TakeProvenance.Recording.LocalInputLoss?
+    private var bandwidthStart: UInt64?
+    private var bandwidthHistory = BandwidthHistory()
+    private var bandwidthSamples: [UUID: BandwidthHistory.Sample] = [:]
     private var writerDrops = 0
     private var lowStorage = false
     private var lastStorageCheck: UInt64 = 0
@@ -210,6 +216,25 @@ final class CameraTakeRecorder: @unchecked Sendable {
         }
     }
 
+    func observeBandwidth(_ samples: [BandwidthHistory.Sample], now: UInt64) {
+        lock.withLock {
+            guard accepting else { return }
+            let start = bandwidthStart ?? now
+            bandwidthStart = start
+            let elapsed = now >= start ? now - start : 0
+            guard elapsed >= (bandwidthHistory.events.last?.elapsedNanoseconds ?? 0) else { return }
+            for sample in samples where sample.isValid {
+                if let previous = bandwidthSamples[sample.nodeID], !sample.differs(from: previous) { continue }
+                bandwidthSamples[sample.nodeID] = sample
+                if bandwidthHistory.events.count < BandwidthHistory.capacity {
+                    bandwidthHistory.events.append(.init(elapsedNanoseconds: elapsed, sample: sample))
+                } else {
+                    bandwidthHistory.omittedEvents += 1
+                }
+            }
+        }
+    }
+
     func observeClock(_ freshness: ClockFreshness, uncertaintyMilliseconds: Double?) {
         lock.withLock {
             guard accepting, !failed, !lowStorage else { return }
@@ -360,12 +385,14 @@ final class CameraTakeRecorder: @unchecked Sendable {
                 let inputGaps = inputSequenceGaps
                 let clock = clockCoverage
                 let localLoss = localInputLoss
+                let history = bandwidthHistory.events.isEmpty ? nil : bandwidthHistory
                 let dropped = overflow
                 let audioDropped = audioOverflow
                 queue.async { [self] in
                     stats.inputSequenceGaps = inputGaps
                     stats.clock = clock
                     stats.localInputLoss = localLoss
+                    stats.bandwidthHistory = history
                     stats.dropped += dropped
                     stats.audioDropped? += audioDropped
                     if let failure { continuation.resume(throwing: failure); return }
@@ -440,7 +467,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
                              colorConversion: requestedColorEncodings.isEmpty ? nil : .init(
                                  requested: SDRInputEncoding.allCases.filter { requestedColorEncodings.contains($0) },
                                  applied: SDRInputEncoding.allCases.filter { appliedColorEncodings.contains($0) }),
-                             lutUsage: lutUsage.isEmpty ? nil : lutUsage),
+                             lutUsage: lutUsage.isEmpty ? nil : lutUsage, bandwidthHistory: stats.bandwidthHistory),
             plugins: provenance.plugins)
         manifest.assets += [.init(role: composite ? .composite : .camera, relativePath: movieName), .init(role: .diagnostics, relativePath: "recording.json")]
         manifest.assets += try auxiliaryTracks?.close() ?? []

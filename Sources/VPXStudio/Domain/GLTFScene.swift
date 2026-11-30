@@ -1,24 +1,221 @@
 import Foundation
+import ImageIO
 import simd
 
 struct SceneVertex: Codable, Sendable {
     var position: SIMD4<Float>
     var normal: SIMD4<Float>
+    var uv: SIMD2<Float>?
+    var tangent: SIMD4<Float>?
+    var uv1: SIMD2<Float>?
+    var color: SIMD4<Float>?
+
+    func coordinates(for set: SceneUVSet) -> SIMD2<Float>? {
+        set == .zero ? uv : uv1
+    }
 }
+enum SceneAlphaMode: String, Codable, Sendable {
+    case opaque = "OPAQUE"
+    case mask = "MASK"
+    case blend = "BLEND"
+}
+enum SceneUVSet: Int, Codable, Sendable {
+    case zero = 0
+    case one = 1
+}
+struct SceneTextureUVSets: Codable, Sendable {
+    var base: SceneUVSet = .zero
+    var metallicRoughness: SceneUVSet = .zero
+    var normal: SceneUVSet = .zero
+    var emissive: SceneUVSet = .zero
+    var occlusion: SceneUVSet = .zero
+}
+struct SceneTextureSampler: Codable, Hashable, Sendable {
+    enum Wrap: Int, Codable, Sendable {
+        case clampToEdge = 33071
+        case mirroredRepeat = 33648
+        case repeatTile = 10497
+    }
+
+    enum Magnification: Int, Codable, Sendable {
+        case nearest = 9728
+        case linear = 9729
+    }
+
+    enum Minification: Int, Codable, Sendable {
+        case nearest = 9728
+        case linear = 9729
+        case nearestMipmapNearest = 9984
+        case linearMipmapNearest = 9985
+        case nearestMipmapLinear = 9986
+        case linearMipmapLinear = 9987
+
+        var usesMipmaps: Bool { self != .nearest && self != .linear }
+    }
+
+    var wrapS: Wrap = .repeatTile
+    var wrapT: Wrap = .repeatTile
+    var magFilter: Magnification = .linear
+    var minFilter: Minification = .linear
+}
+
+struct SceneTextureSamplers: Codable, Sendable {
+    var base: SceneTextureSampler?
+    var metallicRoughness: SceneTextureSampler?
+    var normal: SceneTextureSampler?
+    var emissive: SceneTextureSampler?
+    var occlusion: SceneTextureSampler?
+}
+
+struct SceneTextureTransform: Codable, Sendable, Equatable {
+    var offset = SIMD2<Float>.zero
+    var scale = SIMD2<Float>(repeating: 1)
+    var rotation: Float = 0
+
+    var isFinite: Bool {
+        offset.x.isFinite && offset.y.isFinite && scale.x.isFinite && scale.y.isFinite && rotation.isFinite
+    }
+}
+
+struct SceneTextureTransforms: Codable, Sendable {
+    var base: SceneTextureTransform?
+    var metallicRoughness: SceneTextureTransform?
+    var normal: SceneTextureTransform?
+    var emissive: SceneTextureTransform?
+    var occlusion: SceneTextureTransform?
+}
+
 struct SceneMaterial: Codable, Sendable {
     var baseColor = SIMD4<Float>(0.12, 0.35, 0.75, 1)
     var metallic: Float = 0
     var roughness: Float = 0.5
+    var baseTexture: Data?
+    var metallicRoughnessTexture: Data?
+    var normalTexture: Data?
+    var normalScale: Float?
+    var emissiveFactor: SIMD3<Float>?
+    var emissiveTexture: Data?
+    var occlusionTexture: Data?
+    var occlusionStrength: Float?
+    var alphaMode: SceneAlphaMode?
+    var alphaCutoff: Float?
+    var doubleSided: Bool?
+    var unlit: Bool?
+
+    var textureUVSets: SceneTextureUVSets?
+    var textureSamplers: SceneTextureSamplers?
+    var textureTransforms: SceneTextureTransforms?
+
+    private var textureBindings: [(Data, SceneUVSet)] {
+        let sets = textureUVSets ?? SceneTextureUVSets()
+        return zip([baseTexture, metallicRoughnessTexture, normalTexture, emissiveTexture, occlusionTexture],
+                   [sets.base, sets.metallicRoughness, sets.normal, sets.emissive, sets.occlusion])
+            .compactMap { data, set in data.map { ($0, set) } }
+    }
+
+    var requiredUVSets: Set<SceneUVSet> {
+        Set(textureBindings.map { $0.1 })
+    }
+
+    func texturePixelCount() throws -> Int {
+        if let t = textureTransforms,
+           ![t.base, t.metallicRoughness, t.normal, t.emissive, t.occlusion].allSatisfy({ $0?.isFinite ?? true }) {
+            throw StudioAssetError.invalid("texture transform")
+        }
+        if let alphaCutoff, !alphaCutoff.isFinite || alphaCutoff < 0 {
+            throw StudioAssetError.invalid("alpha cutoff")
+        }
+        if let emissiveFactor, !(0..<3).allSatisfy({ (0...1).contains(emissiveFactor[$0]) }) {
+            throw StudioAssetError.invalid("emissive factor")
+        }
+        if let occlusionStrength, !(0...1).contains(occlusionStrength) {
+            throw StudioAssetError.invalid("occlusion strength")
+        }
+        var count = 0
+        guard normalScale?.isFinite ?? true else { throw StudioAssetError.invalid("normal scale") }
+        for (data, _) in textureBindings {
+            guard data.count <= 8 * 1024 * 1024,
+                  let image = CGImageSourceCreateWithData(data as CFData, nil),
+                  let info = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+                  let width = info[kCGImagePropertyPixelWidth] as? Int,
+                  let height = info[kCGImagePropertyPixelHeight] as? Int,
+                  (1...2048).contains(width), (1...2048).contains(height) else {
+                throw StudioAssetError.invalid("scene texture dimensions")
+            }
+            count += width * height
+        }
+        return count
+    }
 }
 struct SceneMesh: Codable, Sendable { var vertices: [SceneVertex]; var material: SceneMaterial }
+struct ScenePunctualLight: Codable, Sendable, Equatable {
+    enum Kind: String, Codable, Sendable { case directional, point, spot }
+
+    let kind: Kind
+    let position: SIMD3<Float>
+    let direction: SIMD3<Float>
+    let color: SIMD3<Float>
+    let intensity: Float
+    let range: Float?
+    let innerConeAngle: Float?
+    let outerConeAngle: Float?
+
+    var isValid: Bool {
+        guard position.x.isFinite, position.y.isFinite, position.z.isFinite,
+              (0..<3).allSatisfy({ (0...1).contains(color[$0]) }),
+              intensity.isFinite, intensity >= 0,
+              range.map({ $0.isFinite && $0 > 0 }) ?? true else { return false }
+        let lengthSquared = simd_length_squared(direction)
+        guard lengthSquared.isFinite, lengthSquared > 0 else { return false }
+        if kind == .spot {
+            guard let innerConeAngle, let outerConeAngle,
+                  innerConeAngle >= 0, innerConeAngle < outerConeAngle, outerConeAngle <= .pi / 2 else { return false }
+        }
+        return true
+    }
+}
+
 struct StudioScene: Sendable {
     var id = UUID()
     var name: String
-    var meshes: [SceneMesh]
+    var meshes: [SceneMesh] {
+        didSet { meshRevision = UUID() }
+    }
+    private(set) var meshRevision = UUID()
     var lightDirection = simd_normalize(SIMD3<Float>(-0.5, 1, 0.7))
     var lightColor = SIMD3<Float>(repeating: 1)
     var lightIntensity: Float = 3
     var cameraWorldTransform = matrix_identity_float4x4
+    var punctualLights: [ScenePunctualLight]?
+
+    func validatePunctualLights() throws {
+        if let punctualLights, punctualLights.count > 32 || !punctualLights.allSatisfy(\.isValid) {
+            throw StudioAssetError.invalid("punctual lights")
+        }
+    }
+
+    func validateTextureBudget() throws {
+        var remaining = 16 * 1024 * 1024
+        for mesh in meshes {
+            for set in mesh.material.requiredUVSets {
+                guard mesh.vertices.allSatisfy({ vertex in
+                    guard let uv = vertex.coordinates(for: set) else { return false }
+                    return uv.x.isFinite && uv.y.isFinite
+                }) else { throw StudioAssetError.invalid("missing or invalid TEXCOORD_\(set.rawValue)") }
+            }
+            let count = try mesh.material.texturePixelCount()
+            guard count <= remaining else { throw StudioAssetError.invalid("scene texture budget") }
+            remaining -= count
+        }
+    }
+
+    mutating func frameGeometry() {
+        let positions = meshes.flatMap { $0.vertices.map { $0.position.xyz } }
+        let lo = positions.reduce(SIMD3<Float>(repeating: .greatestFiniteMagnitude),simd_min)
+        let hi = positions.reduce(SIMD3<Float>(repeating: -.greatestFiniteMagnitude),simd_max)
+        let center = (lo+hi)/2, radius = max(0.5,simd_length(hi-lo)/2)
+        cameraWorldTransform = simd_inverse(CameraProjection.lookAt(eye: center+SIMD3(0,radius*0.3,radius*3),target: center))
+    }
 
     static var demo: Self {
         let corners: [[SIMD3<Float>]] = [
@@ -52,6 +249,7 @@ struct TakeSceneSnapshot: Codable, Sendable {
     let lightColor: SIMD3<Float>
     let lightIntensity: Float
     let cameraWorldTransform: [SIMD4<Float>]
+    let punctualLights: [ScenePunctualLight]?
 
     init(scene: StudioScene) {
         schemaVersion = 1
@@ -61,6 +259,7 @@ struct TakeSceneSnapshot: Codable, Sendable {
         lightDirection = scene.lightDirection
         lightColor = scene.lightColor
         lightIntensity = scene.lightIntensity
+        punctualLights = scene.punctualLights
         let columns = scene.cameraWorldTransform.columns
         cameraWorldTransform = [columns.0, columns.1, columns.2, columns.3]
     }
@@ -76,8 +275,11 @@ struct TakeSceneSnapshot: Codable, Sendable {
         guard abs(simd_determinant(camera)) > 1e-6, simd_length_squared(lightDirection) > 1e-6 else {
             throw StudioAssetError.invalid("Take scene transform")
         }
-        return StudioScene(id: id, name: name, meshes: meshes, lightDirection: lightDirection,
-            lightColor: lightColor, lightIntensity: lightIntensity, cameraWorldTransform: camera)
+        let scene = StudioScene(id: id, name: name, meshes: meshes, lightDirection: lightDirection,
+            lightColor: lightColor, lightIntensity: lightIntensity, cameraWorldTransform: camera, punctualLights: punctualLights)
+        try scene.validateTextureBudget()
+        try scene.validatePunctualLights()
+        return scene
     }
 }
 
@@ -267,11 +469,7 @@ enum GLTFSceneLoader {
         let scene = try indexed(doc.scenes, doc.scene ?? 0)
         for node in scene.nodes ?? [] { try visit(node, parent: matrix_identity_float4x4) }
         guard !result.meshes.isEmpty else { throw StudioAssetError.invalid("empty scene") }
-        let positions = result.meshes.flatMap { $0.vertices.map { $0.position.xyz } }
-        let lo = positions.reduce(SIMD3<Float>(repeating: .greatestFiniteMagnitude),simd_min)
-        let hi = positions.reduce(SIMD3<Float>(repeating: -.greatestFiniteMagnitude),simd_max)
-        let center = (lo+hi)/2, radius = max(0.5,simd_length(hi-lo)/2)
-        result.cameraWorldTransform = simd_inverse(CameraProjection.lookAt(eye: center+SIMD3(0,radius*0.3,radius*3),target: center))
+        result.frameGeometry()
         return result
     }
 }

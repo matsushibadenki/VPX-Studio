@@ -24,7 +24,7 @@ Apple Silicon向けのリアルタイム・バーチャルプロダクション�
 swift run VPXStudio
 ```
 
-Xcodeで開発する場合は、`Package.swift`を開きます。
+Xcodeで開発する場合は、`Package.swift`を開きます。ThreeXブリッジ込みのmacOSアプリを作成するには、[配布用ビルド手順](docs/PHASE1.md#threexのglb取り込み)を参照してください。
 
 ## 表示言語の追加
 

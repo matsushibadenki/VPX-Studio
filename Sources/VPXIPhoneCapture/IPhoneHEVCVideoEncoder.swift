@@ -37,6 +37,8 @@ public final class IPhoneHEVCVideoEncoder {
     private var encodedWidth: Int32 = 0
     private var encodedHeight: Int32 = 0
     private var shouldForceKeyFrame = true
+    private var quality = CaptureVideoQuality.standard
+    private var cadence = CaptureVideoCadence()
     private let stateLock = NSRecursiveLock()
 
     public init(profile: CaptureVideoProfile = .uhd60HEVC) throws {
@@ -50,8 +52,24 @@ public final class IPhoneHEVCVideoEncoder {
         invalidate()
     }
 
+    func setVideoQuality(_ quality: CaptureVideoQuality) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard self.quality != quality else { return true }
+        if let compressionSession {
+            let status = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_AverageBitRate,
+                value: quality.bitRate(for: profile) as CFNumber)
+            guard status == noErr else { return false }
+        }
+        self.quality = quality
+        cadence.reset()
+        shouldForceKeyFrame = true
+        return true
+    }
+
     public func encode(pixelBuffer: CVPixelBuffer, header: CaptureVideoFrameHeader) throws {
         stateLock.lock(); defer { stateLock.unlock() }
+        if quality != .standard,
+           !cadence.accepts(timestamp: header.captureTimeNanoseconds, frameRate: quality.frameRate(for: profile)) { return }
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         try prepareSessionIfNeeded(width: width, height: height)
@@ -125,12 +143,13 @@ public final class IPhoneHEVCVideoEncoder {
             throw IPhoneHEVCVideoEncoderError.compressionSessionCreationFailed(creationStatus)
         }
 
-        let keyFrameInterval = max(1, Int(profile.frameRate * 2))
+        let targetRate = quality.frameRate(for: profile)
+        let keyFrameInterval = max(1, Int(targetRate * 2))
         let settings: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
-            (kVTCompressionPropertyKey_ExpectedFrameRate, profile.frameRate as CFNumber),
-            (kVTCompressionPropertyKey_AverageBitRate, profile.bitRate as CFNumber),
+            (kVTCompressionPropertyKey_ExpectedFrameRate, targetRate as CFNumber),
+            (kVTCompressionPropertyKey_AverageBitRate, quality.bitRate(for: profile) as CFNumber),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, keyFrameInterval as CFNumber)
         ]
         for (key, value) in settings {

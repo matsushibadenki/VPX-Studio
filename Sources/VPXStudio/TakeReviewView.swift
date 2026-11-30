@@ -1,3 +1,4 @@
+import VPXCaptureProtocol
 import AppKit
 import SwiftUI
 import AVKit
@@ -29,6 +30,9 @@ struct TakeReviewView: View {
     @State private var mattePreviewFailed = false
     @State private var auxiliaryPreviewFrame: Int?
     @State private var recompositionTask: Task<Void, Never>?
+    @State private var recompositionExportTask: Task<Void, Never>?
+    @State private var recompositionExportURL: URL?
+    @State private var recompositionExportError: String?
     @State private var recomposedImage: CGImage?
     @State private var recompositionError = false
     @State private var depthPreview: TakeReviewService.DepthPreview?
@@ -36,6 +40,48 @@ struct TakeReviewView: View {
     @State private var previewHasMatte = false
     @State private var previewDepthRow: TakeAuxiliaryTracks.Row?
     @Environment(\.dismiss) private var dismiss
+
+    private func bandwidthHistory(_ history: CameraTakeRecorder.BandwidthHistory) -> some View {
+        DisclosureGroup(localization.text(.takeBandwidthHistory)) {
+            ForEach(history.events.indices, id: \.self) { index in
+                let event = history.events[index]
+                let sample = event.sample
+                HStack {
+                    Text("\(Double(event.elapsedNanoseconds) / 1e9, specifier: "%.2f") s")
+                    Text(sample.name)
+                    Text(localization.text(bandwidthStateKey(sample.state)))
+                    if let quality = sample.quality {
+                        Text(localization.text(bandwidthQualityKey(quality)))
+                    }
+                    if let rate = sample.megabitsPerSecond {
+                        Text("\(rate, specifier: "%.1f") Mbps")
+                    }
+                }
+            }
+            if history.omittedEvents > 0 {
+                Text("\(localization.text(.takeBandwidthOmitted)) \(history.omittedEvents)")
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+
+    private func bandwidthStateKey(_ state: CameraTakeRecorder.BandwidthHistory.Sample.State) -> LocalizationKey {
+        switch state {
+        case .streaming: .takeBandwidthStreaming
+        case .paused: .nodeMediaPaused
+        case .disconnected: .disconnected
+        case .unknown: .stateUnmeasured
+        }
+    }
+
+    private func bandwidthQualityKey(_ quality: CaptureVideoQuality) -> LocalizationKey {
+        switch quality {
+        case .standard: .adaptiveVideoStandard
+        case .reduced: .adaptiveVideoReduced
+        case .minimum: .adaptiveVideoMinimum
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -114,6 +160,7 @@ struct TakeReviewView: View {
                         }
                     }.font(.caption)
                 }.help(localization.text(.takeRecompositionAssetsHelp))
+                recompositionExportControls(snapshot)
                 if let provenance = snapshot.manifest.provenance {
                     HStack {
                         Label(localization.text(provenance.kind == .configurationSnapshot ? .takeConfigurationSnapshot : .recording),
@@ -154,6 +201,9 @@ struct TakeReviewView: View {
                             }
                         }
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        if let history = recording.bandwidthHistory {
+                            bandwidthHistory(history)
+                        }
                         if let usages = recording.lutUsage {
                             DisclosureGroup("LUT") {
                                 ForEach(usages, id: \.self) { usage in
@@ -332,7 +382,7 @@ struct TakeReviewView: View {
         .padding(16)
         .frame(width: 820, height: playback.player == nil ? 520 : 720)
         .onAppear { if let initialDirectory, review.directory == nil { review.open(initialDirectory) } }
-        .onDisappear { recompositionTask?.cancel(); audioExportTask?.cancel(); audioEditTask?.cancel(); resetAuxiliaryPreview(); assetRestoreTask?.cancel(); playback.stop(); review.cancel() }
+        .onDisappear { recompositionExportTask?.cancel(); recompositionTask?.cancel(); audioExportTask?.cancel(); audioEditTask?.cancel(); resetAuxiliaryPreview(); assetRestoreTask?.cancel(); playback.stop(); review.cancel() }
         .onChange(of: playback.currentAuxiliaryFrame?.frameIndex) { _, index in
             recompositionTask?.cancel()
             recompositionTask = nil
@@ -342,6 +392,9 @@ struct TakeReviewView: View {
         }
         .onChange(of: review.snapshot?.manifest.id) { _, _ in
             audioExportTask?.cancel()
+            recompositionExportTask?.cancel()
+            recompositionExportURL = nil
+            recompositionExportError = nil
             exportedAudioMovie = nil
             audioExportFailed = false
             resetAuxiliaryPreview()
@@ -357,6 +410,59 @@ struct TakeReviewView: View {
             } else {
                 selectedAudioPath = nil
                 audioOffsetMilliseconds = 0
+            }
+        }
+    }
+
+    private func recompositionExportControls(_ snapshot: TakeReviewSnapshot) -> some View {
+        let required: Set<TakeManifest.Asset.Role> = [.sourceFrames, .composite, .scene, .diagnostics, .pose, .matte]
+        let verified = Set(zip(snapshot.manifest.assets, snapshot.results).compactMap { asset, result in
+            result.status == .verified ? asset.role : nil
+        })
+        return HStack(spacing: 8) {
+            Button { chooseRecompositionExport() } label: {
+                Label(localization.text(.takeExportRecomposition), systemImage: "film")
+            }
+            .disabled(recompositionExportTask != nil || !required.isSubset(of: verified))
+            .help(localization.text(.takeExportRecompositionHelp))
+            if let task = recompositionExportTask {
+                ProgressView().controlSize(.small)
+                Button { task.cancel() } label: { Image(systemName: "xmark.circle") }
+                    .accessibilityLabel(localization.text(.takeCancelRecompositionExport))
+                    .help(localization.text(.takeCancelRecompositionExport))
+            } else if let url = recompositionExportURL {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: {
+                    Label(url.lastPathComponent, systemImage: "checkmark.circle").lineLimit(1)
+                }.help(url.path)
+            } else if let error = recompositionExportError {
+                Label(localization.text(.takeRecompositionFailed), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).help(error)
+            }
+        }.font(.caption)
+    }
+
+    private func chooseRecompositionExport() {
+        guard let directory = review.directory, let snapshot = review.snapshot else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = localization.text(.takeExportRecomposition)
+        panel.begin { response in
+            guard response == .OK, let parent = panel.url, review.directory == directory,
+                  review.snapshot?.manifest == snapshot.manifest, recompositionExportTask == nil else { return }
+            let result = parent.appendingPathComponent("VPX-Recomposition-\(UUID().uuidString).mov")
+            recompositionExportURL = nil
+            recompositionExportError = nil
+            recompositionExportTask = Task {
+                defer { recompositionExportTask = nil }
+                do {
+                    try await TakeReviewService().exportRecomposition(directory: directory, manifest: snapshot.manifest, to: result)
+                    if !Task.isCancelled { recompositionExportURL = result }
+                } catch {
+                    if !Task.isCancelled { recompositionExportError = String(describing: error) }
+                }
             }
         }
     }

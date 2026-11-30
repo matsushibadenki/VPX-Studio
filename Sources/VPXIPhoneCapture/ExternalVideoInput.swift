@@ -88,6 +88,10 @@ public final class ExternalVideoInput: @unchecked Sendable {
         return true
     }
 
+    func setVideoQuality(_ quality: CaptureVideoQuality) -> Bool {
+        encoder.setVideoQuality(quality)
+    }
+
     func requestKeyFrame() { lock.withLock { keyFrameRequested = true } }
 
     func stop() {

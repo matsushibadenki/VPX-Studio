@@ -47,6 +47,10 @@ final class LatestVideoFrameStore {
         }
     }
 
+    func observeRecordingBandwidth(_ samples: [CameraTakeRecorder.BandwidthHistory.Sample], now: UInt64) {
+        lock.withLock { recording?.recorder.observeBandwidth(samples, now: now) }
+    }
+
     var recordingFailed: Bool { lock.withLock { recording?.recorder.hasFailed == true } }
 
     func stopRecording() -> CameraTakeRecorder? {

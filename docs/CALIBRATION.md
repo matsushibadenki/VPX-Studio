@@ -21,6 +21,7 @@ JSONのトップレベルは以下。日時はISO 8601。`camera`の内部はExa
 | sampleCount | 検証に使用した点数。4以上 |
 | stageConvention | RH-m-Yup-minusZ |
 | stageRegistration | 任意。Node ID・接続ID・参照空間revision・固定日時・T_stage_from_nodeWorld。旧ファイルでは省略可能 |
+| parameterEvidence | 任意。項目名 `parameter`、出所 `source`、絶対不確かさ `uncertainty` の配列 |
 | intrinsicsMeasurement | v2で必須。ボード寸法、ビュー別・全体のRMSE、最大残差 |
 | checkerboardMeasurement | 任意。外部姿勢の測定条件・点列・最大残差・フォーカス・反復回数。AprilTagの場合はタグIDを含む |
 
@@ -35,6 +36,19 @@ JSONのトップレベルは以下。日時はISO 8601。`camera`の内部はExa
 旧形式を読み込んだ場合は検証済みという情報を補わない。Inspectorで不足理由を確認できる。現在の診断JSON v13は校正プロファイルにステージ対応とボード測定条件も含めて保存する。
 
 公称焦点距離の設定が基準値と異なる場合、フォーカス設定がbreathing表の範囲外の場合も本番開始・ステージ固定を拒否する。外部姿勢の測定から新revisionを生成する手順は[ボード対応点による校正](CHECKERBOARD-CALIBRATION.md)を参照。
+
+### 項目別の不確かさ
+
+`parameterEvidence` を指定した場合は、以下の項目が揃い、推定値が含まれず、不確かさが暫定の許容値以内であることを本番前に確認する。重複・負値・非有限値は読込時に拒否する。
+
+| parameter | 最大不確かさ |
+| --- | --- |
+| focalLengthPixels、principalPointPixels、distortionPixels | 各2 px（歪みは画像上の変位） |
+| stageTranslationMeters | 0.02 m |
+| stageRotationDegrees | 0.5° |
+| breathingMillimeters | 1 mm（breathing表がある場合） |
+
+出所には `measured`、`manufacturer`、`estimated` を使う。メーカー値にも既存のプロファイル検証が必要。省略した旧プロファイルは従来どおり検証する。外部姿勢を再計算した場合は位置・回転の根拠を更新するまで本番開始を拒否する。
 
 ## ARKitレンズ情報の照合
 

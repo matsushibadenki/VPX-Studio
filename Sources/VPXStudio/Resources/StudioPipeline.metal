@@ -201,42 +201,187 @@ kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
     }
     matte.write(float4(alpha),gid);
 }
-struct SceneVertex { float4 position; float4 normal; };
-struct SceneParameters { float4x4 viewProjection; float4x4 lightProjection; float4 camera; float4 lightDirection; float4 radiance; };
-struct MaterialParameters { float4 baseColor; float4 factors; };
-struct MeshOutput { float4 position [[position]]; float3 world; float3 normal; float4 shadow; };
+struct SceneVertex { float4 position; float4 normal; float4 uv; float4 tangent; float4 color; };
+struct SceneParameters { float4x4 viewProjection; float4x4 lightProjection; float4 camera; uint lightCount; uint shadowLightIndex; };
+struct SceneLight {
+    float4 positionAndKind;
+    float4 directionAndRange;
+    float4 radiance;
+    float4 coneCosines;
+};
+struct TextureTransform { float4 linear; float4 offsetAndUVSet; };
+struct TextureTransforms {
+    TextureTransform base;
+    TextureTransform metallicRoughness;
+    TextureTransform normal;
+    TextureTransform emissive;
+    TextureTransform occlusion;
+};
+struct MaterialParameters {
+    float4 baseColor;
+    float4 factors;
+    float4 normalMap;
+    float4 alpha;
+    float4 emission;
+    TextureTransforms transforms;
+    float occlusionStrength;
+    uint unlit;
+};
+struct MeshOutput { float4 position [[position]]; float3 world; float3 normal; float4 shadow; float4 uv; float4 tangent; float4 color; };
 vertex MeshOutput studioMeshVertex(uint id [[vertex_id]], device const SceneVertex* vertices [[buffer(0)]], constant SceneParameters& u [[buffer(1)]]) {
     MeshOutput v;
     v.position=u.viewProjection*vertices[id].position;
     v.world=vertices[id].position.xyz;
     v.normal=vertices[id].normal.xyz;
     v.shadow=u.lightProjection*vertices[id].position;
+    v.uv=vertices[id].uv;
+    v.tangent=vertices[id].tangent;
+    v.color=vertices[id].color;
     return v;
 }
-vertex float4 studioShadowVertex(uint id [[vertex_id]], device const SceneVertex* vertices [[buffer(0)]], constant SceneParameters& u [[buffer(1)]]) {
-    return u.lightProjection*vertices[id].position;
+vertex float4 studioShadowClearVertex(uint id [[vertex_id]]) {
+    constexpr float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+    return float4(positions[id], 1.0, 1.0);
 }
-fragment float4 studioPBR(MeshOutput in [[stage_in]], constant SceneParameters& u [[buffer(0)]],
-    constant MaterialParameters& m [[buffer(1)]], depth2d<float> shadow [[texture(0)]]) {
+struct ShadowOutput { float4 position [[position]]; float4 uv; float4 color; };
+vertex ShadowOutput studioShadowVertex(uint id [[vertex_id]], device const SceneVertex* vertices [[buffer(0)]], constant float4x4& projection [[buffer(1)]]) {
+    return {projection*vertices[id].position, vertices[id].uv, vertices[id].color};
+}
+
+float2 selectUV(float4 uv, constant TextureTransform& t) {
+    return t.offsetAndUVSet.z == 1.0 ? uv.zw : uv.xy;
+}
+float2 transformUV(float2 uv, constant TextureTransform& t) {
+    return float2(dot(t.linear.xy, uv), dot(t.linear.zw, uv)) + t.offsetAndUVSet.xy;
+}
+float2 materialUV(float4 uv, constant TextureTransform& t) {
+    return transformUV(selectUV(uv, t), t);
+}
+float4 studioBaseColor(float4 uv, float4 vertexColor, constant MaterialParameters& m, texture2d<float> baseTexture, sampler baseSampler) {
+    return vertexColor * m.baseColor * (m.factors.z > 0.5 ? baseTexture.sample(baseSampler, materialUV(uv, m.transforms.base)) : float4(1));
+}
+fragment void studioShadowMask(ShadowOutput in [[stage_in]], constant MaterialParameters& m [[buffer(1)]],
+    texture2d<float> baseTexture [[texture(1)]], sampler baseSampler [[sampler(1)]]) {
+    if (m.alpha.x == 1.0 && studioBaseColor(in.uv, in.color, m, baseTexture, baseSampler).a < m.alpha.y) discard_fragment();
+}
+// Dominant axis in the light-to-receiver direction; matches the CPU face order.
+uint pointShadowFace(float3 direction) {
+    float3 magnitude = abs(direction);
+    if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) return direction.x >= 0 ? 0 : 1;
+    if (magnitude.y >= magnitude.z) return direction.y >= 0 ? 2 : 3;
+    return direction.z >= 0 ? 4 : 5;
+}
+fragment float4 studioPBR(MeshOutput in [[stage_in]], bool front [[front_facing]], constant SceneParameters& u [[buffer(0)]],
+    constant MaterialParameters& m [[buffer(1)]], constant SceneLight* lights [[buffer(2)]],
+    constant float4x4* localShadowMatrices [[buffer(3)]], depth2d<float> shadow [[texture(0)]],
+    texture2d<float> baseTexture [[texture(1)]], texture2d<float> mrTexture [[texture(2)]], texture2d<float> normalTexture [[texture(3)]],
+    texture2d<float> emissiveTexture [[texture(4)]], texture2d<float> occlusionTexture [[texture(5)]],
+    depth2d_array<float> localShadows [[texture(6)]],
+    sampler baseSampler [[sampler(1)]], sampler mrSampler [[sampler(2)]], sampler normalSampler [[sampler(3)]],
+    sampler emissiveSampler [[sampler(4)]], sampler occlusionSampler [[sampler(5)]]) {
+    float4 base = studioBaseColor(in.uv, in.color, m, baseTexture, baseSampler);
+    float alpha = m.alpha.x == 2.0 ? base.a : 1.0;
+    if (m.unlit != 0) {
+        if (m.alpha.x == 1.0 && base.a < m.alpha.y) discard_fragment();
+        return float4(base.rgb, alpha);
+    }
     constexpr sampler comparison(filter::linear,compare_func::less_equal,address::clamp_to_edge);
-    float3 N=normalize(in.normal), L=normalize(u.lightDirection.xyz), V=normalize(u.camera.xyz-in.world), H=normalize(L+V);
-    float nl=max(dot(N,L),0.0), nv=max(dot(N,V),0.001), nh=max(dot(N,H),0.0), vh=max(dot(V,H),0.0);
-    float rough=clamp(m.factors.y,0.045,1.0), metal=clamp(m.factors.x,0.0,1.0);
-    float a2=pow(rough,4.0), denominator=nh*nh*(a2-1)+1;
-    float D=a2/(M_PI_F*denominator*denominator+0.0001);
+    float3 N=normalize(in.normal), V=normalize(u.camera.xyz-in.world);
+    if (m.normalMap.x > 0.5) {
+        float2 normalUV = selectUV(in.uv, m.transforms.normal);
+        float3 tangent = in.tangent.xyz;
+        float sign = in.tangent.w;
+        if (abs(sign) < 0.5) {
+            float3 dx = dfdx(in.world), dy = dfdy(in.world);
+            float2 u = dfdx(normalUV), v = dfdy(normalUV);
+            float det = u.x*v.y-u.y*v.x;
+            if (abs(det) > 1e-12) {
+                tangent = (dx*v.y-dy*u.y)/det;
+                float3 bitangent = (dy*u.x-dx*v.x)/det;
+                sign = dot(cross(N,tangent),bitangent) < 0 ? -1.0 : 1.0;
+            }
+        }
+        tangent -= N*dot(N,tangent);
+        if (abs(sign) >= 0.5 && dot(tangent,tangent) > 1e-12) {
+            float3 T = normalize(tangent), B = cross(N,T)*sign;
+            float3 map = normalTexture.sample(normalSampler, transformUV(normalUV, m.transforms.normal)).rgb*2.0-1.0;
+            map.xy *= m.normalMap.y;
+            float3 mapped = T*map.x+B*map.y+N*map.z;
+            if (dot(mapped,mapped) > 1e-12) N = normalize(mapped);
+        }
+    }
+    if (!front) N = -N;
+    if (m.alpha.x == 1.0 && base.a < m.alpha.y) discard_fragment();
+    float nv=max(dot(N,V),0.001);
+    float3 baseColor = base.rgb;
+    float2 mr = m.factors.w > 0.5 ? mrTexture.sample(mrSampler, materialUV(in.uv, m.transforms.metallicRoughness)).bg : float2(1.0);
+    float rough=clamp(m.factors.y*mr.y,0.045,1.0), metal=clamp(m.factors.x*mr.x,0.0,1.0);
+    float a2=pow(rough,4.0);
     float k=pow(rough+1,2.0)/8;
-    float G=(nv/(nv*(1-k)+k))*(nl/(nl*(1-k)+k));
-    float3 F0=mix(float3(0.04),m.baseColor.rgb,metal);
-    float3 F=F0+(1-F0)*pow(1-vh,5.0);
-    float3 specular=D*G*F/(4*nv*max(nl,0.001)+0.0001);
-    float3 diffuse=(1-F)*(1-metal)*m.baseColor.rgb/M_PI_F;
-    float3 coord=in.shadow.xyz/in.shadow.w;
-    float2 uv=coord.xy*float2(0.5,-0.5)+0.5;
-    float visibility=1;
-    if (all(uv >= 0.0) && all(uv <= 1.0) && coord.z >= 0 && coord.z <= 1)
-        visibility=shadow.sample_compare(comparison,uv,coord.z-max(0.0005,0.002*(1-nl)));
-    float3 color=(diffuse+specular)*u.radiance.rgb*nl*visibility + m.baseColor.rgb*0.035;
-    return float4(color,1);
+    float3 F0=mix(float3(0.04),baseColor,metal);
+    float3 direct = float3(0);
+    for (uint i = 0; i < u.lightCount; ++i) {
+        constant SceneLight& light = lights[i];
+        float kind = light.positionAndKind.w;
+        float3 L = -light.directionAndRange.xyz;
+        float attenuation = 1.0;
+        if (kind != 0.0) {
+            float3 delta = light.positionAndKind.xyz - in.world;
+            float distanceSquared = dot(delta, delta);
+            if (distanceSquared <= 0.0) continue;
+            L = delta * rsqrt(distanceSquared);
+            attenuation = 1.0 / max(distanceSquared, 1e-6);
+            float range = light.directionAndRange.w;
+            if (range > 0.0) {
+                float distance = sqrt(distanceSquared);
+                if (distance >= range) continue;
+                float ratio = distance / range;
+                attenuation *= 1.0 - (ratio * ratio) * (ratio * ratio);
+            }
+            if (kind == 2.0) {
+                float cosine = dot(-L, light.directionAndRange.xyz);
+                float cone = saturate((cosine - light.coneCosines.y) /
+                    max(light.coneCosines.x - light.coneCosines.y, 1e-6));
+                attenuation *= cone * cone;
+            }
+        }
+        float nl = dot(N,L);
+        if (nl <= 0.0 || attenuation <= 0.0) continue;
+        float3 halfVector = L + V;
+        float3 H = halfVector * rsqrt(max(dot(halfVector, halfVector), 1e-12));
+        float nh=max(dot(N,H),0.0), vh=max(dot(V,H),0.0);
+        float denominator=nh*nh*(a2-1)+1;
+        float D=a2/(M_PI_F*denominator*denominator+0.0001);
+        float G=(nv/(nv*(1-k)+k))*(nl/(nl*(1-k)+k));
+        float3 F=F0+(1-F0)*pow(1-vh,5.0);
+        float3 specular=D*G*F/(4*nv*max(nl,0.001)+0.0001);
+        float3 diffuse=(1-F)*(1-metal)*baseColor/M_PI_F;
+        float visibility = 1.0;
+        if (i == u.shadowLightIndex) {
+            float3 coord=in.shadow.xyz/in.shadow.w;
+            float2 uv=coord.xy*float2(0.5,-0.5)+0.5;
+            if (all(uv >= 0.0) && all(uv <= 1.0) && coord.z >= 0 && coord.z <= 1)
+                visibility=shadow.sample_compare(comparison,uv,coord.z-max(0.0005,0.002*(1-nl)));
+        }
+        if (light.coneCosines.z > 0.0) {
+            uint slice = uint(light.coneCosines.z) - 1;
+            if (kind == 1.0) slice += pointShadowFace(-L);
+            float4 clip = localShadowMatrices[slice] * float4(in.world, 1);
+            if (clip.w > 0.0) {
+                float3 coord = clip.xyz / clip.w;
+                float2 uv = coord.xy * float2(0.5, -0.5) + 0.5;
+                if (all(uv >= -1e-5) && all(uv <= 1.00001) && coord.z >= 0.0 && coord.z <= 1.0)
+                    visibility = localShadows.sample_compare(comparison, uv, slice, coord.z);
+            }
+        }
+        direct += (diffuse+specular)*light.radiance.rgb*nl*visibility*attenuation;
+    }
+    float ao = m.occlusionStrength > 0.0
+        ? mix(1.0, occlusionTexture.sample(occlusionSampler, materialUV(in.uv, m.transforms.occlusion)).r, m.occlusionStrength) : 1.0;
+    float3 emission = m.emission.rgb;
+    if (m.emission.w > 0.5) emission *= emissiveTexture.sample(emissiveSampler, materialUV(in.uv, m.transforms.emissive)).rgb;
+    float3 color = direct + baseColor*(0.035*ao) + emission;
+    return float4(color, alpha);
 }
 struct QuadOutput { float4 position [[position]]; float2 uv; };
 vertex QuadOutput studioQuad(uint id [[vertex_id]]) {

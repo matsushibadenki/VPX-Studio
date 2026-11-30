@@ -49,6 +49,9 @@ struct NodeMonitoringSnapshot: Codable, Identifiable {
     var lensFrame: NodeLensFrame?
     var motion: NodeMotionSnapshot?
     var mediaControl: NodeMediaControl?
+    var videoLoad: NodeVideoLoad?
+    var videoQuality: NodeVideoQualityControl?
+    var automaticallyPaused: Bool?
 }
 
 

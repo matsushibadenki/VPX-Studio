@@ -111,6 +111,10 @@ public final class IPhoneCaptureCoordinator: NSObject {
         videoEncoder = nil
     }
 
+    func setVideoQuality(_ quality: CaptureVideoQuality) -> Bool {
+        videoEncoder?.setVideoQuality(quality) ?? false
+    }
+
     public func requestVideoKeyFrame() {
         videoEncoder?.requestKeyFrame()
     }

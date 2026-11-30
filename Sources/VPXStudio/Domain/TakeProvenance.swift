@@ -1,4 +1,5 @@
 import Foundation
+import VPXCaptureProtocol
 
 struct TakeProvenance: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable { case configurationSnapshot, recording }
@@ -110,6 +111,47 @@ struct TakeProvenance: Codable, Equatable, Sendable {
             let applied: [SDRInputEncoding]
         }
 
+        struct BandwidthHistory: Codable, Equatable, Sendable {
+            static let capacity = 1024
+
+            struct Sample: Codable, Equatable, Sendable {
+                enum State: String, Codable, Sendable { case streaming, paused, disconnected, unknown }
+
+                let nodeID: UUID
+                let name: String
+                let state: State
+                let quality: CaptureVideoQuality?
+                let megabitsPerSecond: Double?
+
+                func differs(from previous: Self) -> Bool {
+                    guard state == previous.state, quality == previous.quality else { return true }
+                    switch (megabitsPerSecond, previous.megabitsPerSecond) {
+                    case let (current?, last?): return abs(current - last) >= max(1, last * 0.25)
+                    case (nil, nil): return false
+                    default: return true
+                    }
+                }
+
+                var isValid: Bool {
+                    !name.isEmpty && (megabitsPerSecond.map { $0.isFinite && $0 >= 0 } ?? true)
+                }
+            }
+
+            struct Event: Codable, Equatable, Sendable {
+                let elapsedNanoseconds: UInt64
+                let sample: Sample
+            }
+
+            var events: [Event] = []
+            var omittedEvents = 0
+
+            var isValid: Bool {
+                !events.isEmpty && events.count <= Self.capacity && omittedEvents >= 0 &&
+                    events.allSatisfy { $0.sample.isValid } &&
+                    zip(events, events.dropFirst()).allSatisfy { $0.elapsedNanoseconds <= $1.elapsedNanoseconds }
+            }
+        }
+
         let sourceID: UUID
         let width: Int
         let height: Int
@@ -123,6 +165,7 @@ struct TakeProvenance: Codable, Equatable, Sendable {
         var localInputLoss: LocalInputLoss?
         var colorConversion: ColorConversion?
         var lutUsage: [CompositeLUT.Usage]?
+        var bandwidthHistory: BandwidthHistory?
     }
 
     let kind: Kind
@@ -151,6 +194,7 @@ struct TakeProvenance: Codable, Equatable, Sendable {
                   recording.writtenFrames > 0, recording.recorderDrops >= 0,
                   recording.encodedBitDepth.map({ $0 == 8 || $0 == 10 }) ?? true,
                   recording.clock?.isValid ?? true,
+                  recording.bandwidthHistory?.isValid ?? true,
                   recording.colorConversion.map({ color in
                       hasComposite && !color.requested.isEmpty && Set(color.requested).count == color.requested.count &&
                           !color.applied.contains(.automatic) && Set(color.applied).count == color.applied.count

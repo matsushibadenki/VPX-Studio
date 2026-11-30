@@ -7,11 +7,12 @@ enum TakeAudioAudition {
         let source: CMTimeRange
         let destination: CMTime
 
-        init?(video: CMTimeRange, audio: CMTimeRange, offsetMilliseconds: Int) {
+        init?(video: CMTimeRange, audio: CMTimeRange, offsetMilliseconds: Int, sourceVideoStart: CMTime? = nil) {
             guard video.isValid, audio.isValid, video.start.isNumeric, audio.start.isNumeric,
                   video.end.isNumeric, audio.end.isNumeric, video.start >= .zero,
                   (-10_000...10_000).contains(offsetMilliseconds) else { return nil }
-            let shift = CMTime(value: Int64(offsetMilliseconds), timescale: 1_000)
+            let shift = sourceVideoStart.map { audio.start - $0 } ?? CMTime(value: Int64(offsetMilliseconds), timescale: 1_000)
+            guard shift.isNumeric else { return nil }
             let desiredStart = video.start + shift
             let start = max(video.start, desiredStart)
             let end = min(video.end, desiredStart + audio.duration)
@@ -34,7 +35,27 @@ enum TakeAudioAudition {
         try FileManager.default.moveItem(at: staging, to: destination)
     }
 
-    @MainActor static func build(video: AVAsset, audio: AVAsset, offsetMilliseconds: Int) async throws
+    @MainActor static func muxRecomposition(picture: URL, sound: URL, independentOffsetMilliseconds: Int?,
+                                             to destination: URL) async throws -> Bool {
+        let audio = AVURLAsset(url: sound)
+        let tracks = try await audio.loadTracks(withMediaType: .audio)
+        if tracks.isEmpty, independentOffsetMilliseconds == nil { return false }
+        let sourceVideoStart: CMTime?
+        if independentOffsetMilliseconds == nil {
+            guard let source = try await audio.loadTracks(withMediaType: .video).first else {
+                throw Failure.unsupportedTracks
+            }
+            sourceVideoStart = try await source.load(.timeRange).start
+        } else {
+            sourceVideoStart = nil
+        }
+        let audition = try await build(video: AVURLAsset(url: picture), audio: audio,
+            offsetMilliseconds: independentOffsetMilliseconds ?? 0, sourceVideoStart: sourceVideoStart)
+        try await export(composition: audition.composition, to: destination)
+        return true
+    }
+
+    @MainActor static func build(video: AVAsset, audio: AVAsset, offsetMilliseconds: Int, sourceVideoStart: CMTime? = nil) async throws
         -> (composition: AVMutableComposition, timing: TakeAudioTiming) {
         let videos = try await video.loadTracks(withMediaType: .video)
         let audios = try await audio.loadTracks(withMediaType: .audio)
@@ -44,7 +65,8 @@ enum TakeAudioAudition {
         }
         let videoTime = try await videoTrack.load(.timeRange)
         let audioTime = try await audioTrack.load(.timeRange)
-        guard let placement = Placement(video: videoTime, audio: audioTime, offsetMilliseconds: offsetMilliseconds) else {
+        guard let placement = Placement(video: videoTime, audio: audioTime, offsetMilliseconds: offsetMilliseconds,
+                                        sourceVideoStart: sourceVideoStart) else {
             throw Failure.invalidTiming
         }
         let transform = try await videoTrack.load(.preferredTransform)

@@ -19,6 +19,14 @@ struct NodeMonitorView: View {
                 Text("\(studio.admissionLimits.nodes) / \(studio.admissionLimits.videoStreams)").monospacedDigit()
                 Spacer()
             }.font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Toggle(localization.text(.adaptiveVideo), isOn: $studio.adaptiveVideoEnabled)
+                Spacer()
+                Stepper("\(localization.text(.adaptiveBandwidthBudget)) \(Int(studio.adaptiveBandwidthBudgetMbps)) Mbps",
+                        value: $studio.adaptiveBandwidthBudgetMbps, in: 10...200, step: 10)
+                    .fixedSize()
+                    .disabled(!studio.adaptiveVideoEnabled)
+            }.font(.caption)
             ScrollView {
                 ForEach(studio.admissionEvents.reversed()) { event in
                     HStack(alignment: .top) {
@@ -40,16 +48,27 @@ struct NodeMonitorView: View {
                                 Text(node.name).font(.headline).lineLimit(1).help(node.name)
                                 Spacer(minLength: 8)
                                 Button {
-                                    studio.setNodeMediaSuspended(node.mediaControl?.suspended != true, nodeID: node.id)
+                                    studio.setNodeMediaSuspended(node.mediaControl?.suspended == false, nodeID: node.id)
                                 } label: {
-                                    Image(systemName: node.mediaControl?.suspended == true ? "play.fill" : "pause.fill")
+                                    Image(systemName: node.mediaControl?.suspended != false ? "play.fill" : "pause.fill")
                                 }
-                                .disabled(!node.connected || node.mediaControl?.pending != nil)
-                                .help(localization.text(node.mediaControl?.suspended == true ? .resumeNodeMedia : .pauseNodeMedia))
-                                .accessibilityLabel(localization.text(node.mediaControl?.suspended == true ? .resumeNodeMedia : .pauseNodeMedia))
+                                .disabled(!node.connected || node.mediaControl?.pending != nil ||
+                                          !studio.canSetNodeMediaSuspended(node.mediaControl?.suspended == false, nodeID: node.id))
+                                .help(localization.text(node.mediaControl?.suspended != false ? .resumeNodeMedia : .pauseNodeMedia))
+                                .accessibilityLabel(localization.text(node.mediaControl?.suspended != false ? .resumeNodeMedia : .pauseNodeMedia))
                                 Image(systemName: node.connected ? "circle.fill" : "circle")
                                     .foregroundStyle(node.connected ? .green : .secondary)
                                     .help(localization.text(node.connected ? .connected : .disconnected))
+                            }
+                            if let device = studio.deviceRegistry.devices.first(where: { $0.id == node.id }) {
+                                Picker(localization.text(.nodeRole), selection: Binding(
+                                    get: { studio.deviceRegistry.devices.first(where: { $0.id == node.id })?.role ?? device.role },
+                                    set: { studio.setNodeRole($0, for: node.id) })) {
+                                    ForEach(DeviceRole.allCases.filter { $0.supports(device.descriptor.capabilities) }) { role in
+                                        Text(localization.text(role.localizationKey)).tag(role)
+                                    }
+                                }
+                                .disabled(!studio.canChangeNodeRole)
                             }
                             if node.mediaControl?.pending != nil {
                                 Label(localization.text(.nodeMediaPending), systemImage: "clock").font(.caption)
@@ -60,6 +79,17 @@ struct NodeMonitorView: View {
                                 Label(localization.text(.nodeMediaPaused), systemImage: "pause.circle").font(.caption)
                             }
                             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                                if let load = node.videoLoad {
+                                    metric(.adaptiveVideoRate, String(format: "%.1f Mbps · %.1f fps",
+                                        load.megabitsPerSecond, load.decodedFramesPerSecond))
+                                    metric(.adaptiveDecodeWork, String(format: "%.0f ms/s", load.decodeMillisecondsPerSecond))
+                                    metric(.networkTransport, milliseconds(load.transportDelayMilliseconds))
+                                }
+                                if let controller = node.videoQuality {
+                                    let key = controller.unavailable ? .adaptiveVideoUnavailable :
+                                        controller.requested != nil ? .nodeMediaPending : qualityKey(controller.quality)
+                                    metric(.adaptiveVideoQuality, localization.text(key), warning: controller.unavailable)
+                                }
                                 metric(.nodeFrameAge, milliseconds(node.frameAgeMilliseconds), warning: (node.frameAgeMilliseconds ?? .infinity) > 500)
                                 metric(.decodeDuration, milliseconds(node.decodeMilliseconds))
                                 metric(.tracking, localization.text(qualityKey(node.poseQuality)))
@@ -96,8 +126,18 @@ struct NodeMonitorView: View {
         switch reason {
         case .nodeLimit: .admissionNodeLimit
         case .videoLimit: .admissionVideoLimit
+        case .bandwidthBudget: .admissionBandwidthBudget
+        case .decoderBudget: .admissionDecoderBudget
+        case .transportBacklog: .admissionTransportBacklog
         case .identityChanged: .admissionIdentityChanged
         case .capabilitiesChanged: .admissionCapabilitiesChanged
+        }
+    }
+    private func qualityKey(_ quality: CaptureVideoQuality) -> LocalizationKey {
+        switch quality {
+        case .standard: .adaptiveVideoStandard
+        case .reduced: .adaptiveVideoReduced
+        case .minimum: .adaptiveVideoMinimum
         }
     }
     private func qualityKey(_ quality: StreamQuality) -> LocalizationKey {

@@ -3,8 +3,14 @@ import Foundation
 public struct CaptureMediaControlResult: Codable, Sendable, Equatable {
     public let commandID: UUID
     public let suspended: Bool
-    public init(commandID: UUID, suspended: Bool) {
-        self.commandID = commandID; self.suspended = suspended
+    public let videoQuality: CaptureVideoQuality?
+    public let accepted: Bool?
+
+    public init(commandID: UUID, suspended: Bool, videoQuality: CaptureVideoQuality? = nil, accepted: Bool? = nil) {
+        self.commandID = commandID
+        self.suspended = suspended
+        self.videoQuality = videoQuality
+        self.accepted = accepted
     }
 }
 
