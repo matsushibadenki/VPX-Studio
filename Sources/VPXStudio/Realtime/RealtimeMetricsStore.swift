@@ -5,6 +5,8 @@ import IOSurface
 
 struct RealtimeMetricsSnapshot: Codable, Sendable {
     var depthPreview: DepthPreviewTelemetry?
+    var cleanPlateID: UUID?
+    var cleanPlateState: CleanPlate.State?
     var temporalMatteMode: TemporalMattePolicy.Mode?
     var poseAlignment: PoseAlignmentTelemetry?
     var protection = OutputProtection.normal
@@ -40,6 +42,13 @@ final class RealtimeMetricsStore: @unchecked Sendable {
 
     func recordPoseAlignment(_ measurement: PoseAlignmentTelemetry?) {
         lock.lock(); snapshot.poseAlignment = measurement; lock.unlock()
+    }
+
+    func recordCleanPlate(id: UUID?, state: CleanPlate.State?) {
+        lock.lock()
+        snapshot.cleanPlateID = id
+        snapshot.cleanPlateState = state
+        lock.unlock()
     }
 
     func recordTemporalMatte(_ mode: TemporalMattePolicy.Mode) {

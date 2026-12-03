@@ -13,6 +13,18 @@ VPX Studioを、Apple Silicon Mac上で動作するリアルタイム・バー�
 - 🔴 [Later] 計画済みだが、直近のリリースには含めない作業
 - ⭕️ [Pending] 実機・外部機材などが必要で、現在の開発環境では検証できない受入項目
 
+### Zero Densityを参照する開発方針
+
+2026年12月2日時点の公開資料から、Reality 5.8（Reality Hub 2.2／Nodos／Lino）、Traxis Camera Tracking 4.0、Traxis Talent Tracking 3.0を参照する。VPX Studioの標準構成はApple Silicon MacのMetal合成と既存Capture Nodeを使う。Zero Density製品との接続はオプションのアダプタで扱い、製品版・設定・入出力プロファイルごとに対応可否を記録する。Realityエンジンによる描画を使う場合は、別ホスト上の対応環境と接続する。 [公式ドキュメント](https://docs.zerodensity.io/)・[Reality 5.8の構成とバージョン](https://docs.zerodensity.io/reality-5.8/installations/reality-software-component-versions)・[Realityエンジンの対応環境](https://docs.zerodensity.io/reality-5.8/installations/system-requirements/reality-engine-hardware)
+
+| 参照する製品・機能 | VPX Studioでの導入順 | フェーズ |
+| --- | --- | --- |
+| Reality Keyerの画像ベースのキー | 固定画角のクリーンプレート、追跡付き3Dプレート、実写の投影と光の相互作用 | Phase 3・5 |
+| Traxisのカメラ・レンズ・出演者追跡 | FreeD受信、ズーム／フォーカス別校正、OpenTrackIO、出演者のID別追跡 | Phase 3・6 |
+| Nodosの映像処理グラフ | 型付きパスの設定・再現、放送用映像I/O、外部エンジンの評価 | Phase 5・6・7 |
+| Reality Hub／Linoの番組運用 | Preview／Program、データ差し替え可能なテンプレートとランダウン、公開REST APIによる連携 | Phase 6・横断要件 |
+| Reality XRのLEDセット拡張 | 平面LEDで同期・投影を検証し、曲面、内外フラスタム、色合わせ、セット拡張へ拡張 | Phase 7 |
+
 ## 2. プロジェクト全体の節目
 
 | 節目                | 到達条件                                           | 主な成果物                                      |
@@ -232,6 +244,16 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 
 校正済み入力でカメラを移動させたとき、CG背景の位置ずれを数値と映像で検証できる。校正期限切れ、残差超過、座標系不一致は本番開始前に検出される。
 
+### 画像ベースのキーと追跡付きレンズ校正
+
+Reality Keyerは被写体のいない背景画像との比較でマットを生成する。Zero Densityの仮想スタジオ手順では、入力のレンズ歪み補正、サイクロラマへのプレート投影、合成、出力への歪み再適用を組み合わせる。 [Reality Keyer](https://docs.zerodensity.io/reality-5.8/user-guide/nodegraph-actions/nodegraph/node-reference/reality-keyer/)・[追跡付き仮想スタジオの構成](https://docs.zerodensity.io/reality-5.8/tutorials/virtual-fly-over/creating-graph)
+
+- 🟢 [Done] 固定カメラの現在フレームをInspectorでクリーンプレートとして取得する。カメラID、映像寸法・形式、レンズ情報、校正revision、色変換を照合し、同じMetalパスで正規化する。画面周辺の緑背景が一致するときだけtrimapの境界αを補助し、確定前景・背景と既存の時間補正履歴を維持する。Inspectorで入力との左右比較と採否を確認できる。追跡付きカメラや背景一致を確認できない場合は既存のキーへ戻る。
+- 🟠 [Next] 確定前景を保護しながら、髪・薄布のαと緑かぶりの抑制を個別に調整できるようにする。入力、プレート、α、合成の比較をREHEARSE／REVIEWに設け、参照α付きの合成素材で輪郭誤差と時間方向のちらつきを比較する。 [Reality Keyerの調整手順](https://docs.zerodensity.io/reality-5.8/user-guide/nodegraph-actions/nodegraph/node-reference/reality-keyer/fine-tuning-reality-keyer)
+- 🟠 [Next] チェッカーボード／AprilTagの既存校正を拡張し、ズーム・フォーカスの採取点ごとに内部パラメータ、主点、歪み、ブリージングを保存する。トラッカーから光学中心への変換を別に管理し、採取点間の補間は検証済み範囲に限定する。既存の単一条件プロファイルも読み込めるようにする。 [Traxis Automatic Lens Profiling](https://docs.zerodensity.io/traxishub-4.0/traxis-hub/automatic-lens-profiling/)
+- 🔴 [Later] 同期Pose・有効なレンズ値・ステージ形状を使い、複数方向で取得したプレートをサイクロラマへ投影・再投影する。投影が無効な画素は既存キーへ戻す。ガベージマット、実写のステージへの投影、接地影・反射はマットと別パスにし、個別に検証する。
+- ⭕️ [Pending] 固定カメラと移動カメラ、ズームやフォーカスを変更する放送レンズ、照明変動のあるグリーンバックで、既存キーとの輪郭比較、周辺再投影誤差、フォールバック、4K/60p時のGPU負荷を確認する。
+
 ## 8. Phase 4 — 複数iPhone Hostと帯域制御
 
 ### 目的
@@ -366,7 +388,12 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 - 🟢 [Done] 合成収録の保存フレームと同じ索引・PTSに、デコード済み元映像の画素を非圧縮で紐付ける。画素形式、寸法、色メタデータ、バイト範囲を記録し、SHA-256照合後に元映像とマット・深度・Pose参照をまとめて取得できる。
 - 🟢 [Done] Take Reviewで、照合済みの元映像・保存αマット・フレームPose・同一ARKit深度を保存PTSで揃え、保存シーン・合成設定・適用LUTを使ってMetalで短い無音試写を再生する。対象は現在位置から最大60フレーム、1秒未満、長辺640画素。
 - 🟢 [Done] Take Reviewから全フレームを保存PTSで順にMetal再合成し、元の合成解像度でSDR ProRes 422 MOVへ書き出す。作業用コピーをSHA-256で照合し、映像は1フレームずつ読み込む。保存済みの音声同期設定があれば独立音声とオフセットを使用し、通常は収録音声の時刻を維持する。中断・失敗時は一時ファイルを除去する。
-- 🟠 [Next] Take Review内の長尺・音声付き再合成再生を実装する。10-bitを保持する再合成書き出し経路を追加する。
+- 🟢 [Done] Take Reviewの「再合成を全編再生」で、照合済み素材から長辺最大1,280画素の一時H.264 MOVを生成し、収録音声または保存した同期設定の独立音声と再生する。生成後は一時停止・シークでき、画面を閉じると一時ファイルを削除する。
+- 🟢 [Done] オフライン再合成ではGPU処理にライブのフレーム期限を適用せず、描画完了を待つ。入力形式・色・姿勢の異常は引き続き検出する。
+- 🟢 [Done] 全編再生・書き出しの作業用コピーは同一APFSボリュームでクローンを使い、複製後にSHA-256を照合する。別ボリュームではコピーしながら照合する。
+- 🟢 [Done] Take Reviewの書き出しメニューでHEVC Main 10を選択できる。MetalのRGBA16Float合成結果を収録と共通のカーネルでRec.709の10-bit 4:2:0に変換し、音声処理後のMOVの輝度・色差ビット深度を照合してから保存する。
+- ⭕️ [Pending] 実収録した10-bit階調チャートで元映像と再合成MOVの階調・色・音声同期を比較し、対応Macで4Kの書き出し性能を確認する。
+- ⭕️ [Pending] 長尺の実収録Takeで全編再生の準備時間、一時ディスク使用量、シーク後のリップシンクを確認する。
 - ⭕️ [Pending] 実機の長尺4K Takeで、再合成MOVの色、音声同期、書き出し時間、作業ディスク使用量を確認する。
 - ⭕️ [Pending] 実LiDAR搭載iPhoneと実カメラの4K60／10-bit Takeで、同期Pose・深度遮蔽・輪郭・LUTの再現性、照合時間とGPU負荷を確認する。
 - ⭕️ [Pending] 実iPhone／Macカメラの4K60・10-bit長時間収録で、書き込み帯域、容量保護、フレームごとの対応を照合する。
@@ -386,7 +413,9 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 - 🟢 [Done] 合成収録で適用した3D LUTの元ファイルをTakeに同梱する。ReviewでLUT行を選び、復元アイコンからマニフェスト・SHA-256を再照合して現在の合成へ適用できる。
 - 🟢 [Done] Takeの機器情報に収録開始時点のNode能力、役割、接続状態を保存する。
 - 🟢 [Done] 収録中のNode別の映像状態・画質・受信HEVCペイロードの実測Mbpsを経過時間付きでTakeに保存し、Take Reviewで3言語表示する。初期値、状態・画質の変化、有意な帯域変動を最大1,024件記録し、上限後の省略件数も保存する。
-- 🟠 [Next] 再合成で必要になる追加アセットの同梱を進める。
+- 🟢 [Done] 合成Takeに固定カメラのクリーンプレート素材、カメラ・校正・色の対応情報、フレーム別の採否を保存する。Take Reviewで状態を確認し、SHA-256照合済みのプレートを一致するカメラ・設定へ復元できる。再合成は保存済みの補正後αを使い、プレートがない旧Takeも従来どおり読み込める。
+- ⭕️ [Pending] 実グリーンバックの収録で、画面を横切る人物、照明変化、カメラのわずかなずれに対する判定と、Take保存・復元、再合成でのマット再現性を確認する。
+- 🔴 [Later] 既存Realtime Frame Graphの上に、映像・マット・深度・Pose・レンズ・外部レンダーの型付き入出力、時刻と色の契約、パス設定のrevisionを定義する。依存欠損や循環は出力切替前に検出し、検証済み構成をフレーム境界で反映してTakeへ保存する。 [Nodosの処理グラフとレンダラー分離](https://docs.zerodensity.io/reality-5.8/user-guide/reality5-platform/nodos/)
 - ⭕️ [Pending] 複数iPhoneの実Wi-Fiで帯域を変動させ、画質変更・一時停止・再開・切断がTake Reviewの履歴と一致することを確認する。
 - ⭕️ [Pending] 実カメラの8-bit／10-bit TakeからLUTを復元し、復元前後の合成色と元のLUTファイルのSHA-256を照合する。
 - ⭕️ [Pending] 実カメラ入力で既知のLUTを使い、8-bit／10-bitの保存映像とTakeの適用状態・SHA-256を照合する。
@@ -418,7 +447,10 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 ### 作業項目
 
 - 🔴 [Later] SDI／HDMIキャプチャ、NDI、ProRes入力・出力をVideoIOアダプタとして追加。
-- 🔴 [Later] FreeD、Mo-Sys、stYpe、Ncam、OptiTrack等をTrackingアダプタとして追加。
+- 🟠 [Next] FreeDをTrackingアダプタで受信する。カメラID、軸・単位、画面方向、ズーム／フォーカスの値域を機種別に明示し、VPXのStage座標に変換する。歪みや光学中心は対応する校正プロファイルから補う。取得時刻がない場合は受信時刻と映像との実測補正を用い、推定と同期ロックを区別する。記録したパケットでカメラID分離、途切れ、外れ値と復帰を再現する。 [Traxis Hub 4.0](https://docs.zerodensity.io/traxishub-4.0/traxis-hub/)・[FreeD送信の項目制限](https://docs.zerodensity.io/traxishub-3.1/traxis-hub/configuration/objects/sending-tracking-data)
+- 🔴 [Later] OpenTrackIOの公開スキーマに沿って時刻・Pose・カメラ／レンズ値を共通契約へ接続する。FreeDの受信実績をもとに、送信機別のサポート版と項目を明記する。Mo-Sys、stYpe、Ncam、OptiTrack等の専用経路は公開仕様・必要機材・運用要件に基づいて追加する。 [SMPTE RiS OpenTrackIO仕様](https://ris-pub.smpte.org/ris-osvp-metadata-camdkit/)・[Traxis Hub 3.1の実験的OpenTrackIO対応](https://docs.zerodensity.io/traxishub-3.1/whats-new)
+- 🔴 [Later] 出演者トラッカーはカメラ追跡と独立に登録する。人物ID・Stage位置・時刻・鮮度を管理し、CGとの位置合わせや人物追従グラフィックスに利用する。遮蔽・退場・ID入れ替わりでは関連付けを解除し、αマットは既存の映像処理から取得する。 [Traxis Talent TrackingのFreeD配信](https://docs.zerodensity.io/talents-3.0/calibration-and-configuration/adding-engines)
+- ⭕️ [Pending] Traxis Hub、対応カメラとレンズエンコーダで、追跡プロトコルの版・送出項目、軸と時刻、レンズ校正ファイルの交換条件、追跡断からの復帰を照合する。複数出演者の実機検証では遮蔽と交差時のID維持を確認する。
 - 🔴 [Later] FIZ／ズーム／フォーカス／絞りエンコーダをLensアダプタへ追加。
 - 🔴 [Later] Genlock、PTP、LTC/VITCをClock Sampleへ統合し、ロック状態と不確かさを表示。
 - 🔴 [Later] 10／12-bit HDR、OCIO／ACEScg、出力デバイス別変換を実装。
@@ -429,6 +461,13 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 ### 完了条件
 
 対応機材構成で、入力形式、同期状態、レンズ・Pose品質、経路別遅延、出力状態を監視しながら連続運用できる。
+
+### 放送グラフィックスとReality Hub連携
+
+- 🟠 [Next] ローカルのテロップから、型付きテンプレート、キュー順、出力チャンネルを定義する。REHEARSEのPreviewとLIVEのProgramを独立させ、Previewで確認したrevisionだけを明示操作で送出できるようにする。操作と結果をログに保存し、無効なキューやチャンネル競合は送出前に表示する。 [Lino Playout](https://docs.zerodensity.io/reality-5.8/user-guide/lino/)
+- 🔴 [Later] テンプレートへ画像・数値データ、開始／継続／終了の遷移を追加し、AR、フル画面、オーバーレイを論理チャンネルで分離する。SDIのFill（カラー）／Key（α）と埋め込み音声をフレーム単位で同期し、外部スイッチャーでの合成を確認する。 [Linoのチャンネル構成例](https://docs.zerodensity.io/reality-5.8/user-guide/lino/operating-lino/project-overview)・[Reality 5.8のSDI機材](https://docs.zerodensity.io/reality-5.8/installations/system-requirements/reality-engine-hardware)
+- 🔴 [Later] Reality Hubの公開REST APIに接続するオプションアダプタを用意する。初期段階はエンジン・プロジェクト・チャンネル・ランダウンの読み取りを対象とする。認証キーはKeychainに保存し、送出操作はバージョンと権限の照合、Previewでの検証、明示的なProgram許可が揃ってから追加する。応答が途切れた操作は状態を読み直す。 [Reality Hub REST API](https://docs.zerodensity.io/reality-5.8/rhubapi)
+- ⭕️ [Pending] Reality Hub 2.2を基準に対象ビルド・ライセンス・API権限を記録し、実機でPreviewとProgramの分離、切断時の操作状態、SDI Fill／Keyと音声の整列を確認する。評価環境の利用条件は構成ごとに確認する。 [Open Studio License Program](https://www.zerodensity.io/open-studio-program/)
 
 ### カメラ・ジンバル操作API対応
 
@@ -467,7 +506,9 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 ### 作業項目
 
 - 🔴 [Later] `LEDWallProfile`（パネル配置、物理寸法、色、輝度、遅延、スキャン）を実装。
-- 🔴 [Later] カメラPoseに基づくoff-axis frustumとLED出力同期を実装。
+- 🔴 [Later] 平面LEDの試験から始める。校正したパネルと映像同期Poseによるoff-axisフラスタム、位置合わせ用ワイヤーフレーム、LED出力の時刻と遅延を検証する。その後、曲面キャンバス、撮影範囲の内側と照明用の外側のフラスタム、壁外のセット拡張マスク、撮影した壁とCGの測色・色合わせを追加する。 [Curve XRの出力とフラスタム](https://docs.zerodensity.io/reality-5.8/tutorials/curved-led-pipeline-with-curve-xr-node/curve-xr-node-details)・[Reality 5.8の色合わせ機能](https://docs.zerodensity.io/reality-5.8/whats-new/)
+- 🔴 [Later] 外部レンダラーを入力として扱う契約を設け、色・深度・αの取得可否、レンズ投影情報、共有フレームID、色変換、遅延予算を評価する。Reality／Nodosとの接続は公開SDKまたは検証済み映像I/Oの範囲で試し、まず1系統の映像入力を対象とする。 [Nodos外部連携の概要](https://docs.zerodensity.io/reality-5.8/user-guide/reality5-platform/nodos/)
+- ⭕️ [Pending] 対応LEDプロセッサとカメラで走査・露光・Genlock、フラスタム境界のずれ、セット拡張の継ぎ目、Wall／Programの色を測定する。iPhone接続時はネットワーク時刻推定の経路として別に計測する。
 - 🔴 [Later] プロファイル、校正、同期が有効な場合のみ本番出力を許可するポリシーを追加。
 - 🔴 [Later] OpenUSDのレイヤー、バリアント、参照、限定Runtime Parameterを実装。
 - 🟢 [Done] ローカルThreeXの `threex_storage::gltf_geometry` を使い、内蔵バッファ付きGLBの静的三角形をVPX Studioへ取り込む。Metalでの描画とTakeのシーン保存に既存経路を使用する。
@@ -556,6 +597,9 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 | 校正         | ステージ変換、内部パラメータ、残差、有効期限を保存し、LIVE前に検証できる     |
 | 収録         | 映像、設定、校正、シーン、診断、補助パスの参照をTakeへ保存できる             |
 | 復旧         | 入力断、Pose断、同期断、ストレージ不足時の保護動作がプロファイルどおりである |
+| プレートキー | 参照αのある素材で同一条件の輪郭誤差とちらつきを計測する。プレート不一致時は既存キーと同等の結果に戻り、Takeから設定と適用履歴を照合できる |
+| 番組送出     | Previewの編集や再接続でProgramが意図せず変わらず、承認したキューと出力ログが一致する。SDI対応時はFill／Keyと音声のずれも計測する |
+| LEDセット拡張 | カメラ移動時の内外フラスタム境界と壁外の継ぎ目を確認し、位置ずれ、色差、および映像・追跡・壁出力の遅延を構成ごとに記録できる |
 | UI           | 日本語・英語・简体中文、ライト・ダーク、Safe Area、狭い画面を確認できる      |
 
 ## 15. 直近の着手順
@@ -565,6 +609,8 @@ iPhoneを、映像カメラ、トラッキング端末、IMU、対応機種の�
 3. 🟢 [Done] Phase 2のAVCapture映像、深度転送、UDP分離、権限説明、品質イベント、不確かさ付き時刻整列を実装。実機受入はPhase 2本体のPendingへ集約する。
 4. 🟢 [Done] Phase 3のステージ固定とCalibration ProfileをLIVE前チェックへ接続する。項目別の実測精度はPhase 3のPendingで確認する。
 5. 🟠 [Next] Phase 4の解像度・センサーレート交渉と、実デコーダ空き資源による受け入れを追加する。実測負荷による暫定受入、初期画質、接続後の自動調整は実装済み。
-6. 🔴 [Later] Take、プロ機材、LED wall、高品位レンダリングを順に追加する。
+6. 🟢 [Done] 固定カメラのクリーンプレート、既存キーへの復帰、Take保存・復元を実装した（Phase 3・5）。参照α付き素材での比較と緑かぶりの調整はPhase 3のNextに残す。
+7. 🟠 [Next] FreeD受信とステージ座標・映像時刻の整列を追加し、ズーム／フォーカス別のレンズ校正につなぐ。ソフトウェアで再現可能な入力から進め、機器ごとの同期・精度は実機で認定する（Phase 3・6）。
+8. 🟠 [Next] ローカルテロップのPreview／Programとキュー運用を実装する。外部REST連携、放送出力、LED Wallは個別のマイルストーンとする（Phase 6・7）。
 
 各ステップでは、機能実装と同じ変更でテスト、診断表示、失敗時の劣化方針、3言語文言を更新する。性能や同期品質を測定できない機能は、次の本番向けフェーズの完了条件に含めない。

@@ -14,9 +14,13 @@ struct TakeDepthOcclusion: Codable, Equatable, Sendable {
     var lowConfidence = false
 }
 
-struct TakeOcclusionReadback: @unchecked Sendable {
+struct TakeGPUReadback: @unchecked Sendable {
     // The recording command owns the buffer until GPU completion.
     let buffer: MTLBuffer
+
+    var cleanPlateState: CleanPlate.State {
+        CleanPlate.State(rawValue: buffer.contents().load(as: UInt32.self)) ?? .unavailable
+    }
 }
 
 struct TakeAuxiliaryFrame: Sendable {
@@ -48,10 +52,14 @@ struct TakeAuxiliaryFrame: Sendable {
     var lut: CompositeLUT.Usage?
     var depthOcclusion: TakeDepthOcclusion?
     var depthSameARKitFrame: Bool?
-    var depthOcclusionReadback: TakeOcclusionReadback?
+    var depthOcclusionReadback: TakeGPUReadback?
+    var cleanPlateState: CleanPlate.State?
+    var cleanPlateReadback: TakeGPUReadback?
 
     /// Reads the flags only after Metal has completed the recorded output.
-    mutating func finishDepthOcclusion() {
+    mutating func finishGPUReadbacks() {
+        cleanPlateState = cleanPlateReadback?.cleanPlateState ?? cleanPlateState
+        cleanPlateReadback = nil
         guard let result = depthOcclusionReadback else { return }
         let flags = result.buffer.contents().load(as: UInt32.self)
         depthOcclusion?.applied = flags & 1 != 0
@@ -102,6 +110,7 @@ final class TakeAuxiliaryTracks {
         var depthOcclusion: TakeDepthOcclusion?
         var depthSameARKitFrame: Bool?
         var originalVideo: TakeSourceFrame.Index?
+        var cleanPlateState: CleanPlate.State?
 
         var depthOffsetMilliseconds: Double? {
             guard let depth, let inputHostSeconds, inputHostSeconds.isFinite,
@@ -170,7 +179,7 @@ final class TakeAuxiliaryTracks {
             sourceID: frame?.sourceID, inputSequence: frame?.inputSequence, inputHostSeconds: frame?.inputHostSeconds,
             matte: matteRange, matteWidth: matte?.width, matteHeight: matte?.height, depth: depth, pose: frame?.pose,
             colorConversion: frame?.colorConversion, lut: frame?.lut, depthOcclusion: frame?.depthOcclusion,
-            depthSameARKitFrame: depth == nil ? nil : frame?.depthSameARKitFrame, originalVideo: original)
+            depthSameARKitFrame: depth == nil ? nil : frame?.depthSameARKitFrame, originalVideo: original, cleanPlateState: frame?.cleanPlateState)
         var line = try encoder.encode(row)
         line.append(0x0A)
         _ = try write(line, to: "frames.jsonl")

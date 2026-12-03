@@ -35,7 +35,7 @@ enum SDRInputEncoding: String, CaseIterable, Codable {
 }
 
 enum CompositeDebugView: String, CaseIterable, Codable { case composite, scene, video, matte, depth, depthConfidence
-    case lensCorrection, colorConversion, pose, trimap
+    case lensCorrection, colorConversion, pose, trimap, cleanPlate
 }
 enum OutputProtection: String, Codable { case normal, inputLost, trackingLost, poseUnaligned, gpuOverload, unknownColor, unsupportedFormat }
 

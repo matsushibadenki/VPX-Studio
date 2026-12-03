@@ -8,6 +8,16 @@ VPX Studioを、Apple Silicon Mac上で動作するリアルタイム・バー�
 
 各フェーズは、前フェーズの計測可能な受け入れ基準を満たしてから進める。未検証の機能を重ねて原因を不明確にしない。
 
+## Zero Densityの公開仕様を参照する拡張
+
+- 🟢 [Done] Reality Keyerを参考に、固定カメラのクリーンプレートをMetalのキーとTakeの再合成へ追加した。
+- 🟠 [Next] Traxisの運用を参考に、FreeD追跡とズーム／フォーカス別の校正を進める。
+- 🟠 [Next] Linoを参考に、テロップのテンプレート、キュー、Preview／Programを追加する。
+- 🔴 [Later] 追跡付き3Dプレート、OpenTrackIO、Reality Hub REST API、放送用Fill／Key、曲面LEDとセット拡張を段階的に追加する。
+- ⭕️ [Pending] Traxis、Reality Hub、SDI、LED Wallの実構成で相互運用・同期・画質を確認する。
+
+対応範囲と受入条件は[詳細ロードマップ](docs/ROADMAP.md#zero-densityを参照する開発方針)に記載する。
+
 ## 現在地
 
 - [Done] macOS Swift Package、SwiftUI Studio画面、MetalKitプレビューを作成。
@@ -165,7 +175,7 @@ VPX Studioを、Apple Silicon Mac上で動作するリアルタイム・バー�
 **目的:** プロ向け映像・トラッキング・同期系をアダプタとして追加する。
 
 - [Later] SDI/HDMIキャプチャ、NDI、ProRes収録・出力を実装。
-- [Later] FreeD、外部カメラトラッカー、レンズエンコーダをTracking/Lensアダプタとして実装。
+- 🟠 [Next] FreeDカメラ追跡をTrackingアダプタとして実装し、レンズエンコーダの校正へ接続する。
 - [Later] Genlock、PTP、LTC/VITCの同期状態をClock Sampleへ統合。
 - [Later] 10/12-bit HDR、ACES／OCIO、出力別カラー変換を実装。
 - [Later] LIVEモードの権限分離、出力保護、運用ログを実装。

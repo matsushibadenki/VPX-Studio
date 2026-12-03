@@ -31,6 +31,7 @@ struct TakeReviewView: View {
     @State private var auxiliaryPreviewFrame: Int?
     @State private var recompositionTask: Task<Void, Never>?
     @State private var recompositionExportTask: Task<Void, Never>?
+    @State private var showingFullRecomposition = false
     @State private var recompositionExportURL: URL?
     @State private var recompositionExportError: String?
     @State private var recomposedImage: CGImage?
@@ -108,6 +109,12 @@ struct TakeReviewView: View {
                     .disabled(!canRestoreLUT || assetRestoreTask != nil)
                     .help(localization.text(.restoreTakeLUT))
                     .accessibilityLabel(localization.text(.restoreTakeLUT))
+                if selectedPlaybackPath == CleanPlate.path {
+                    Button { restoreSelectedAsset(role: .cleanPlate) } label: { Image(systemName: "photo") }
+                        .disabled(!canRestoreCleanPlate || assetRestoreTask != nil)
+                        .help(localization.text(.restoreCleanPlate))
+                        .accessibilityLabel(localization.text(.restoreCleanPlate))
+                }
                 Button { restoreSelectedAsset(role: .diagnostics) } label: { Image(systemName: "slider.horizontal.3") }
                     .disabled(!canRestoreCompositeSettings || assetRestoreTask != nil)
                     .help(localization.text(.restoreTakeCompositeSettings))
@@ -364,6 +371,11 @@ struct TakeReviewView: View {
                             Label(localization.text(PoseAlignmentTelemetry.Mode(rawValue: row.pose?.mode ?? "")?.localizationKey
                                 ?? .poseAlignmentUnavailable), systemImage: "move.3d")
                                 .help(localization.text(.poseAlignment))
+                            if let plate = row.cleanPlateState {
+                                Image(systemName: plate == .matched ? "photo.badge.checkmark" : "photo")
+                                    .help(localization.text(plate.localizationKey))
+                                    .accessibilityLabel(localization.text(plate.localizationKey))
+                            }
                             if let occlusion = row.depthOcclusion {
                                 Label(depthOcclusionDescription(occlusion), systemImage: "square.3.layers.3d.down.right")
                                     .lineLimit(1).help(depthOcclusionDescription(occlusion))
@@ -381,6 +393,11 @@ struct TakeReviewView: View {
         }
         .padding(16)
         .frame(width: 820, height: playback.player == nil ? 520 : 720)
+        .sheet(isPresented: $showingFullRecomposition) {
+            if let directory = review.directory, let snapshot = review.snapshot {
+                TakeRecompositionPlayer(directory: directory, manifest: snapshot.manifest, localization: localization)
+            }
+        }
         .onAppear { if let initialDirectory, review.directory == nil { review.open(initialDirectory) } }
         .onDisappear { recompositionExportTask?.cancel(); recompositionTask?.cancel(); audioExportTask?.cancel(); audioEditTask?.cancel(); resetAuxiliaryPreview(); assetRestoreTask?.cancel(); playback.stop(); review.cancel() }
         .onChange(of: playback.currentAuxiliaryFrame?.frameIndex) { _, index in
@@ -415,15 +432,24 @@ struct TakeReviewView: View {
     }
 
     private func recompositionExportControls(_ snapshot: TakeReviewSnapshot) -> some View {
-        let required: Set<TakeManifest.Asset.Role> = [.sourceFrames, .composite, .scene, .diagnostics, .pose, .matte]
-        let verified = Set(zip(snapshot.manifest.assets, snapshot.results).compactMap { asset, result in
-            result.status == .verified ? asset.role : nil
-        })
+        let canPrepare = snapshot.canRecomposeMovie
         return HStack(spacing: 8) {
-            Button { chooseRecompositionExport() } label: {
+            Button {
+                playback.stop()
+                recompositionTask?.cancel()
+                showingFullRecomposition = true
+            } label: {
+                Label(localization.text(.takePlayFullRecomposition), systemImage: "play.rectangle")
+            }
+            .disabled(recompositionExportTask != nil || !canPrepare)
+            .help(localization.text(.takeFullRecompositionHelp))
+            Menu {
+                Button("ProRes 422") { chooseRecompositionExport(format: .proRes422) }
+                Button("HEVC Main 10 · 10-bit") { chooseRecompositionExport(format: .hevcMain10) }
+            } label: {
                 Label(localization.text(.takeExportRecomposition), systemImage: "film")
             }
-            .disabled(recompositionExportTask != nil || !required.isSubset(of: verified))
+            .disabled(recompositionExportTask != nil || !canPrepare)
             .help(localization.text(.takeExportRecompositionHelp))
             if let task = recompositionExportTask {
                 ProgressView().controlSize(.small)
@@ -441,7 +467,7 @@ struct TakeReviewView: View {
         }.font(.caption)
     }
 
-    private func chooseRecompositionExport() {
+    private func chooseRecompositionExport(format: RecompositionMovieFormat) {
         guard let directory = review.directory, let snapshot = review.snapshot else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -458,7 +484,7 @@ struct TakeReviewView: View {
             recompositionExportTask = Task {
                 defer { recompositionExportTask = nil }
                 do {
-                    try await TakeReviewService().exportRecomposition(directory: directory, manifest: snapshot.manifest, to: result)
+                    try await TakeReviewService().exportRecomposition(directory: directory, manifest: snapshot.manifest, to: result, format: format)
                     if !Task.isCancelled { recompositionExportURL = result }
                 } catch {
                     if !Task.isCancelled { recompositionExportError = String(describing: error) }
@@ -649,6 +675,13 @@ struct TakeReviewView: View {
             && snapshot.results.contains { $0.relativePath == path && $0.status == .verified }
     }
 
+    private var canRestoreCleanPlate: Bool {
+        guard studio.canCaptureCleanPlate, !review.isLoading, selectedPlaybackPath == CleanPlate.path,
+              let snapshot = review.snapshot else { return false }
+        return snapshot.manifest.assets.contains { $0.role == .cleanPlate && $0.relativePath == CleanPlate.path }
+            && snapshot.results.contains { $0.relativePath == CleanPlate.path && $0.status == .verified }
+    }
+
     private var canRestoreCompositeSettings: Bool {
         guard studio.canRestoreTakeScene, !review.isLoading, let snapshot = review.snapshot,
               selectedPlaybackPath == "diagnostics.json" else { return false }
@@ -661,6 +694,7 @@ struct TakeReviewView: View {
         case .scene: canRestoreSelection
         case .calibration: canRestoreCalibration
         case .lut: canRestoreLUT
+        case .cleanPlate: canRestoreCleanPlate
         case .diagnostics: canRestoreCompositeSettings
         default: false
         }
@@ -684,6 +718,13 @@ struct TakeReviewView: View {
                     try Task.checkCancellation()
                     guard review.snapshot?.manifest == snapshot.manifest, review.directory == directory else { return }
                     if studio.restoreTakeLUT(lut) { dismiss() }
+                case .cleanPlate:
+                    let plate = try await service.restoreCleanPlate(directory: directory,
+                        manifest: snapshot.manifest, generation: studio.cleanPlateSourceGeneration)
+                    try Task.checkCancellation()
+                    guard review.snapshot?.manifest == snapshot.manifest, review.directory == directory else { return }
+                    try studio.restoreCleanPlate(plate)
+                    dismiss()
                 case .diagnostics:
                     let settings = try await service.restoreCompositeSettings(directory: directory, manifest: snapshot.manifest)
                     try Task.checkCancellation()
@@ -837,6 +878,7 @@ struct TakeReviewView: View {
         case .scene: .scenePass
         case .color: .inputColor
         case .lut: .takeLUTAsset
+        case .cleanPlate: .cleanPlateAsset
         case .diagnostics: .diagnosticsHistory
         }
     }

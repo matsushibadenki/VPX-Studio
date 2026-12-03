@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 import CoreGraphics
 import CoreMedia
 import MetalKit
@@ -10,6 +11,18 @@ struct TakeRecompositionPreview: Sendable {
         let image: CGImage
     }
     let frames: [Frame]
+}
+
+enum RecompositionMovieFormat {
+    case proRes422, hevcMain10, playback
+
+    var codec: AVVideoCodecType {
+        switch self {
+        case .proRes422: .proRes422
+        case .hevcMain10: .hevc
+        case .playback: .h264
+        }
+    }
 }
 
 private enum RecompositionTrack: CaseIterable, Hashable {
@@ -95,7 +108,9 @@ extension TakeReviewService {
     }
 
     /// Stage verified binary streams on disk and render one video frame at a time.
-    func exportRecomposition(directory: URL, manifest: TakeManifest, to destination: URL) async throws {
+    func exportRecomposition(directory: URL, manifest: TakeManifest, to destination: URL,
+                             format: RecompositionMovieFormat = .proRes422,
+                             progress: @Sendable (Int, Int) -> Void = { _, _ in }) async throws {
         let parent = destination.deletingLastPathComponent()
         let scopedTake = directory.startAccessingSecurityScopedResource()
         let scopedParent = parent.startAccessingSecurityScopedResource()
@@ -145,9 +160,16 @@ extension TakeReviewService {
         }
 
         let picture = staging.appendingPathComponent("recomposed.mov")
-        let encoder = try RecompositionMovieWriter(url: picture, width: width, height: height)
+        let scale = format == .playback ? min(1, 1280 / Double(max(width, height))) : 1
+        let outputWidth = max(2, Int(Double(width) * scale) / 2 * 2)
+        let outputHeight = max(2, Int(Double(height) * scale) / 2 * 2)
+        let encoder = try RecompositionMovieWriter(url: picture, width: outputWidth, height: outputHeight,
+            format: format)
+        var rendered = 0
+        var reportedPercent = -1
         defer { encoder.cancelIfWriting() }
-        try renderRecomposition(directory: directory, manifest: manifest, rows: rows, maximumDimension: nil,
+        try renderRecomposition(directory: directory, manifest: manifest, rows: rows, maximumDimension: nil, movieSize: (outputWidth, outputHeight),
+            tenBit: format == .hevcMain10,
             read: { track, range in
                 guard let handle = tracks[track], (1...256 * 1024 * 1024).contains(range.length),
                       !range.offset.addingReportingOverflow(UInt64(range.length)).overflow else {
@@ -158,7 +180,15 @@ extension TakeReviewService {
                     throw StudioAssetError.invalid("Incomplete Take export frame")
                 }
                 return data
-            }, consume: encoder.append(_:at:))
+            }, consume: { texture, time in
+                try encoder.append(texture, at: time)
+                rendered += 1
+                let percent = rendered * 100 / rows.count
+                if percent != reportedPercent {
+                    progress(rendered, rows.count)
+                    reportedPercent = percent
+                }
+            })
         try await encoder.finish(at: duration)
 
         let sync = manifest.audioSync
@@ -166,13 +196,15 @@ extension TakeReviewService {
         let completed = staging.appendingPathComponent("finished.mov")
         let hasAudio = try await TakeAudioAudition.muxRecomposition(picture: picture, sound: sound,
             independentOffsetMilliseconds: sync?.offsetMilliseconds, to: completed)
+        let output = hasAudio ? completed : picture
+        if format == .hevcMain10 { try await CameraTakeRecorder.verify10BitMovie(at: output) }
         try Task.checkCancellation()
         guard try TakeManifest.load(from: directory) == manifest else { throw PlaybackError.reviewChanged }
-        try files.moveItem(at: hasAudio ? completed : picture, to: destination)
+        try files.moveItem(at: output, to: destination)
     }
 
     private func renderRecomposition(directory: URL, manifest: TakeManifest, rows: [TakeAuxiliaryTracks.Row],
-                                     maximumDimension: Int?,
+                                     maximumDimension: Int?, movieSize: (width: Int, height: Int)? = nil, tenBit: Bool = false,
                                      read: (RecompositionTrack, TakeAuxiliaryTracks.Range) throws -> Data,
                                      consume: (any MTLTexture, CMTime) throws -> Void) throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw StudioAssetError.invalid("Metal device") }
@@ -189,13 +221,15 @@ extension TakeReviewService {
         let usedLUT = rows.contains { $0.lut?.applied == true }
         let lut = usedLUT ? try restoreLUT(directory: directory, manifest: manifest, relativePath: CompositeLUT.takeAssetPath) : nil
 
-        let pipeline = try MetalFramePipeline(device: device, pixelFormat: .bgra8Unorm_srgb)
+        let pixelFormat: MTLPixelFormat = tenBit ? .rgba16Float : .bgra8Unorm_srgb
+        let pipeline = try MetalFramePipeline(device: device, pixelFormat: pixelFormat)
         let scale = maximumDimension.map { min(1, Double($0) / Double(max(outputWidth, outputHeight))) } ?? 1
-        let width = max(1, Int(Double(outputWidth) * scale)), height = max(1, Int(Double(outputHeight) * scale))
-        let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+        let width = movieSize?.width ?? max(1, Int(Double(outputWidth) * scale))
+        let height = movieSize?.height ?? max(1, Int(Double(outputHeight) * scale))
+        let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
             width: width, height: height, mipmapped: false)
-        targetDescriptor.storageMode = .shared
-        targetDescriptor.usage = .renderTarget
+        targetDescriptor.storageMode = tenBit ? .private : .shared
+        targetDescriptor.usage = tenBit ? [.renderTarget, .shaderRead] : .renderTarget
         guard let target = device.makeTexture(descriptor: targetDescriptor) else { throw StudioAssetError.invalid("Take recomposition target") }
         let metrics = RealtimeMetricsStore()
         let sourceID = UUID()
@@ -255,7 +289,7 @@ extension TakeReviewService {
                     hostReceiveTime: time, colorMetadata: source.color, pixelBuffer: source.buffer, quality: .nominal,
                     telemetry: .init(captured: seconds), arKitCaptureNanoseconds: stamp)
                 let command = try pipeline.encode(frame: frame, target: target, settings: settings, metrics: metrics,
-                                                  now: seconds, frameSourceID: sourceID, savedMatte: mask)
+                                                  now: seconds, frameSourceID: sourceID, savedMatte: mask, enforceRealtimeGPUDeadline: false)
                 command.commit()
                 command.waitUntilCompleted()
                 guard command.status == .completed, metrics.read().protection == .normal else {
@@ -272,10 +306,15 @@ private final class RecompositionMovieWriter {
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
 
-    init(url: URL, width: Int, height: Int) throws {
+    private var packer: CompositeCapture?
+    private var packingQueue: MTLCommandQueue?
+    private let tenBit: Bool
+
+    init(url: URL, width: Int, height: Int, format: RecompositionMovieFormat) throws {
+        tenBit = format == .hevcMain10
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.proRes422,
+        var settings: [String: Any] = [
+            AVVideoCodecKey: format.codec,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoColorPropertiesKey: [
@@ -283,9 +322,16 @@ private final class RecompositionMovieWriter {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
-        ])
+        ]
+        if tenBit {
+            settings[AVVideoCompressionPropertiesKey] = [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel]
+        }
+        guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw CameraTakeRecorder.Failure.writerFailed }
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height
         ])
@@ -309,18 +355,34 @@ private final class RecompositionMovieWriter {
         var pixelBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer) == kCVReturnSuccess,
               let buffer = pixelBuffer else { throw CameraTakeRecorder.Failure.writerFailed }
-        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
-            throw CameraTakeRecorder.Failure.writerFailed
-        }
-        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
+        if tenBit {
+            if packer == nil {
+                packer = CompositeCapture(device: texture.device)
+                packingQueue = texture.device.makeCommandQueue()
+            }
+            guard let command = packingQueue?.makeCommandBuffer(),
+                  let planes = packer?.encodeMain10(texture, into: buffer, on: command) else {
+                throw CameraTakeRecorder.Failure.invalid10BitOutput
+            }
+            withExtendedLifetime(planes) {
+                command.commit()
+                command.waitUntilCompleted()
+            }
+            guard command.status == .completed else { throw CameraTakeRecorder.Failure.invalid10BitOutput }
+        } else {
+            guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+                throw CameraTakeRecorder.Failure.writerFailed
+            }
+            guard let address = CVPixelBufferGetBaseAddress(buffer) else {
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                throw CameraTakeRecorder.Failure.writerFailed
+            }
+            texture.getBytes(address, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            throw CameraTakeRecorder.Failure.writerFailed
         }
-        texture.getBytes(address, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
-        CVPixelBufferUnlockBaseAddress(buffer, [])
         CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, tenBit ? kCVImageBufferTransferFunction_ITU_R_709_2 : kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
         CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         guard adaptor.append(buffer, withPresentationTime: time) else {
             throw writer.error ?? CameraTakeRecorder.Failure.writerFailed

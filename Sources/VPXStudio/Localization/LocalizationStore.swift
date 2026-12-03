@@ -34,6 +34,10 @@ enum LocalizationKey: String {
     case checkerboardIntrinsicsExpired
     case solveCheckerboard, checkerboardHelp, checkerboardSolving, checkerboardInvalid, checkerboardIntrinsicsMismatch, checkerboardDegenerate, checkerboardResidualRejected, checkerboardMaximumResidual, checkerboardMeasured
     case takeExportSyncedMovie, takeExportSyncedMovieFailed
+    case captureCleanPlate, captureCleanPlateHelp, clearCleanPlate, restoreCleanPlate, cleanPlateAsset
+    case cleanPlateComparison, cleanPlateComparisonHelp
+    case cleanPlateMatched, cleanPlateBackgroundMismatch, cleanPlateConfigurationMismatch, cleanPlateUnavailable
+    case takePlayFullRecomposition, takeFullRecompositionHelp
     case takeExportRecomposition, takeExportRecompositionHelp, takeCancelRecompositionExport
     case takePreviewRecomposition, takePreviewRecompositionHelp, takeRecompositionFailed
     case takeOriginalFrames

@@ -17,11 +17,27 @@ struct TakeReviewSnapshot: Sendable {
         var id: TakeManifest.Asset.Role { role }
     }
 
+    var canRecomposeMovie: Bool {
+        var required: [(TakeManifest.Asset.Role, String)] = [
+            (.sourceFrames, TakeSourceFrame.path), (.composite, "composite.mov"), (.scene, "scene.vpx.json"),
+            (.diagnostics, "diagnostics.json"), (.pose, "frames.jsonl"), (.matte, "matte.f16le")
+        ]
+        if let sync = manifest.audioSync { required.append((.audio, sync.relativePath)) }
+        if manifest.provenance?.recording?.lutUsage?.contains(where: { $0.applied }) == true {
+            required.append((.lut, CompositeLUT.takeAssetPath))
+        }
+        let verifiedPaths = Set(results.filter { $0.status == .verified }.map(\.relativePath))
+        return required.allSatisfy { role, path in
+            verifiedPaths.contains(path) && manifest.assets.contains { $0.role == role && $0.relativePath == path }
+        }
+    }
+
     var recompositionAssets: [RecompositionAsset] {
         let checks: [(TakeManifest.Asset.Role, String?)] = [
             (.sourceFrames, TakeSourceFrame.path), (.camera, nil), (.scene, "scene.vpx.json"), (.diagnostics, "diagnostics.json"),
             (.calibration, manifest.provenance?.calibration?.relativePath ?? "calibration.json"),
-            (.pose, "frames.jsonl"), (.matte, "matte.f16le"), (.depth, "depth.bin"), (.lut, "look.cube")
+            (.pose, "frames.jsonl"), (.matte, "matte.f16le"), (.depth, "depth.bin"), (.lut, "look.cube"),
+            (.cleanPlate, CleanPlate.path)
         ]
         let integrity = Dictionary(results.map { ($0.relativePath, $0.status) }, uniquingKeysWith: { _, latest in latest })
         return checks.map { role, path in
@@ -171,6 +187,15 @@ actor TakeReviewService {
         let lut = try CompositeLUT.parse(bytes, name: reference.name)
         try Task.checkCancellation()
         return lut
+    }
+
+    func restoreCleanPlate(directory: URL, manifest: TakeManifest, generation: UUID?) throws -> CleanPlate {
+        let scoped = directory.startAccessingSecurityScopedResource()
+        defer { if scoped { directory.stopAccessingSecurityScopedResource() } }
+        guard try TakeManifest.load(from: directory) == manifest else { throw PlaybackError.reviewChanged }
+        let data = try manifest.verifiedAssetData(relativePath: CleanPlate.path, role: .cleanPlate,
+            in: directory, maximumSize: CleanPlate.maximumAssetSize)
+        return try CleanPlate.decode(data, generation: generation)
     }
 
     func previewMatte(directory: URL, manifest: TakeManifest, row: TakeAuxiliaryTracks.Row) throws -> CGImage {

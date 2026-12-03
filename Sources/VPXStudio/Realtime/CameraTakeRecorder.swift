@@ -148,6 +148,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
     private let auxiliaryTracks: TakeAuxiliaryTracks?
     private let sceneSnapshot: TakeSceneSnapshot?
     private let compositeLUT: CompositeLUT?
+    private let cleanPlate: CleanPlate?
     private let request: TakeSnapshotRequest
     private let parent: URL
     private let scoped: Bool
@@ -155,7 +156,8 @@ final class CameraTakeRecorder: @unchecked Sendable {
     private let destination: URL
 
     init(request: TakeSnapshotRequest, parent: URL, sourceID: UUID, composite: Bool = false, preserve10Bit: Bool = false,
-         sceneSnapshot: TakeSceneSnapshot? = nil, compositeLUT: CompositeLUT? = nil) throws {
+         sceneSnapshot: TakeSceneSnapshot? = nil, compositeLUT: CompositeLUT? = nil, cleanPlate: CleanPlate? = nil) throws {
+        self.cleanPlate = composite ? cleanPlate : nil
         self.compositeLUT = compositeLUT
         self.sceneSnapshot = sceneSnapshot
         self.preserve10Bit = preserve10Bit
@@ -433,7 +435,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
         }
     }
 
-    private static func verify10BitMovie(at url: URL) async throws {
+    static func verify10BitMovie(at url: URL) async throws {
         let tracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)
         guard let track = tracks.first else { throw Failure.invalid10BitOutput }
         let formats = try await track.load(.formatDescriptions)
@@ -482,6 +484,10 @@ final class CameraTakeRecorder: @unchecked Sendable {
             let path = CompositeLUT.takeAssetPath
             try compositeLUT.originalBytes.write(to: staging.appendingPathComponent(path), options: .withoutOverwriting)
             manifest.assets.append(.init(role: .lut, relativePath: path, sha256: compositeLUT.reference.sha256))
+        }
+        if let cleanPlate {
+            try cleanPlate.saved(to: staging.appendingPathComponent(CleanPlate.path))
+            manifest.assets.append(.init(role: .cleanPlate, relativePath: CleanPlate.path))
         }
         try manifest.sealAssets(in: staging)
         try manifest.save(to: staging)

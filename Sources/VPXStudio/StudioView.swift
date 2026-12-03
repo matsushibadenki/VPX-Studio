@@ -303,6 +303,24 @@ struct StudioView: View {
                 }
             }
             .disabled(isProduction || studio.isPreparingRecording || studio.isLoadingCompositeLUT)
+            HStack {
+                Button(localization.text(.captureCleanPlate), systemImage: "photo.badge.plus") {
+                    studio.captureCleanPlate()
+                }
+                .disabled(!studio.canCaptureCleanPlate)
+                .help(localization.text(.captureCleanPlateHelp))
+                if studio.cleanPlate != nil {
+                    if let state = studio.cleanPlateState {
+                        Image(systemName: state == .matched ? "checkmark.circle" : "exclamationmark.circle")
+                            .help(localization.text(state.localizationKey))
+                            .accessibilityLabel(localization.text(state.localizationKey))
+                    }
+                    Button(localization.text(.clearCleanPlate), systemImage: "xmark.circle") { studio.clearCleanPlate() }
+                        .labelStyle(.iconOnly)
+                        .disabled(!studio.canRestoreTakeScene)
+                        .help(localization.text(.clearCleanPlate))
+                }
+            }
             Picker(localization.text(.debugPass), selection: $studio.debugView) {
                 Text(localization.text(.compositePass)).tag(CompositeDebugView.composite)
                 Text(localization.text(.scenePass)).tag(CompositeDebugView.scene)
@@ -314,11 +332,18 @@ struct StudioView: View {
                 Text(localization.text(.lensComparisonPass)).tag(CompositeDebugView.lensCorrection)
                 Text(localization.text(.colorComparisonPass)).tag(CompositeDebugView.colorConversion)
                 Text(localization.text(.posePreviewPass)).tag(CompositeDebugView.pose)
+                if studio.cleanPlate != nil {
+                    Text(localization.text(.cleanPlateComparison)).tag(CompositeDebugView.cleanPlate)
+                }
             }
             .labelsHidden()
             .accessibilityLabel(localization.text(.debugPass))
             .help(localization.text(.debugPass))
             .disabled(isProduction)
+            if studio.debugView == .cleanPlate {
+                let help = localization.text(.cleanPlateComparisonHelp)
+                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+            }
             if studio.debugView == .trimap {
                 let help = localization.text(.trimapHelp)
                 Image(systemName: "info.circle").help(help).accessibilityLabel(help)

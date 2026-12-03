@@ -26,6 +26,32 @@ final class CompositeCapture {
         let textures: [CVMetalTexture]
     }
 
+    /// The caller retains the plane references until the command completes.
+    func encodeMain10(_ source: MTLTexture, into buffer: CVPixelBuffer, on command: MTLCommandBuffer) -> [CVMetalTexture]? {
+        guard let cache, let pack10Bit, source.pixelFormat == .rgba16Float,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+              CVPixelBufferGetPlaneCount(buffer) == 2 else { return nil }
+        func plane(_ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
+            var reference: CVMetalTexture?
+            let usage = [kCVMetalTextureUsage: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, usage, format,
+                CVPixelBufferGetWidthOfPlane(buffer, index), CVPixelBufferGetHeightOfPlane(buffer, index),
+                index, &reference) == kCVReturnSuccess else { return nil }
+            return reference
+        }
+        guard let y = plane(0, .r16Unorm), let uv = plane(1, .rg16Unorm),
+              let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pack10Bit)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(luma, index: 1)
+        encoder.setTexture(chroma, index: 2)
+        encoder.dispatchThreads(MTLSize(width: chroma.width, height: chroma.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+        encoder.endEncoding()
+        return [y, uv]
+    }
+
     func encode(_ source: MTLTexture, on command: MTLCommandBuffer, to recorder: CameraTakeRecorder, at time: CMTime,
                 auxiliary: TakeAuxiliaryFrame? = nil, matte: MTLTexture? = nil, matteFence: MTLFence? = nil) {
         guard slots.wait(timeout: .now()) == .success else { recorder.dropVideoFrame(); return }
@@ -44,42 +70,28 @@ final class CompositeCapture {
             recorder.dropVideoFrame()
             return
         }
-        func plane(_ format: MTLPixelFormat, width: Int, height: Int, index: Int) -> MTLTexture? {
-            var reference: CVMetalTexture?
-            let attributes = tenBit ? [kCVMetalTextureUsage: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary : nil
-            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, attributes, format,
-                width, height, index, &reference) == kCVReturnSuccess, let reference else { return nil }
-            planes.append(reference)
-            return CVMetalTextureGetTexture(reference)
-        }
         var destination: MTLTexture?
         if tenBit {
-            guard source.pixelFormat == .rgba16Float, let pack10Bit,
-                  let luma = plane(.r16Unorm, width: width, height: height, index: 0),
-                  let chroma = plane(.rg16Unorm, width: width / 2, height: height / 2, index: 1),
-                  let encoder = command.makeComputeCommandEncoder() else {
+            guard let refs = encodeMain10(source, into: buffer, on: command) else {
                 slots.signal()
                 recorder.dropVideoFrame()
                 return
             }
-            encoder.setComputePipelineState(pack10Bit)
-            encoder.setTexture(source, index: 0)
-            encoder.setTexture(luma, index: 1)
-            encoder.setTexture(chroma, index: 2)
-            encoder.dispatchThreads(MTLSize(width: width / 2, height: height / 2, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
-            encoder.endEncoding()
+            planes = refs
         } else {
-            destination = plane(.bgra8Unorm, width: width, height: height, index: 0)
-            guard destination != nil else {
+            var ref: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm,
+                width, height, 0, &ref) == kCVReturnSuccess, let ref, let texture = CVMetalTextureGetTexture(ref) else {
                 slots.signal()
                 recorder.dropVideoFrame()
                 return
             }
+            planes = [ref]
+            destination = texture
         }
         guard let blit = command.makeBlitCommandEncoder() else {
             command.addCompletedHandler { [slots, copy = Copy(buffer: buffer, textures: planes)] _ in
-                withExtendedLifetime(copy) { slots.signal() }
+                withExtendedLifetime(copy) { _ = slots.signal() }
             }
             recorder.dropVideoFrame()
             return
@@ -90,7 +102,7 @@ final class CompositeCapture {
             guard let storage = source.device.makeBuffer(length: stride * height, options: .storageModeShared) else {
                 blit.endEncoding()
                 command.addCompletedHandler { [slots, copy = Copy(buffer: buffer, textures: planes)] _ in
-                    withExtendedLifetime(copy) { slots.signal() }
+                    withExtendedLifetime(copy) { _ = slots.signal() }
                 }
                 recorder.dropVideoFrame()
                 return
@@ -112,7 +124,7 @@ final class CompositeCapture {
             defer { slots.signal() }
             if completed.status == .completed {
                 var recorded = auxiliary
-                recorded?.finishDepthOcclusion()
+                recorded?.finishGPUReadbacks()
                 recorder.submitVideo(copy.buffer, at: time, auxiliary: recorded, matte: matteCopy)
             } else { recorder.dropVideoFrame() }
         }

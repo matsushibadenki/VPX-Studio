@@ -22,6 +22,10 @@ struct StudioRenderSettings: Sendable {
     var depthPreview: DepthPreviewInput?
     var depthPreviewFarMeters: Float = 10
     var compositeLUT: CompositeLUT?
+    var cleanPlate: CleanPlate?
+    var cleanPlateCalibrationID: UUID?
+    var cleanPlateCalibrationRevision: Int?
+    var cleanPlateFixedCamera = false
 }
 
 private struct VideoParameters {
@@ -282,6 +286,9 @@ final class MetalFramePipeline {
     let device: MTLDevice
     let queue: MTLCommandQueue
     private let normalize: MTLComputePipelineState
+    private let verifyPlatePipeline: MTLComputePipelineState
+    private var normalizedPlate: (id: UUID, texture: MTLTexture, command: MTLCommandBuffer)?
+    private var unguidedMatteTexture: MTLTexture?
     private let mattePipeline: MTLComputePipelineState
     private let blendMeshPipeline: MTLRenderPipelineState
     private let blendDepthState: MTLDepthStencilState
@@ -337,6 +344,10 @@ final class MetalFramePipeline {
         guard let nf = library.makeFunction(name: "normalizeCamera"), let af = library.makeFunction(name: "buildMatte") else { throw StudioAssetError.invalid("compute functions") }
         normalize = try device.makeComputePipelineState(function: nf)
         mattePipeline = try device.makeComputePipelineState(function: af)
+        guard let verifyPlate = library.makeFunction(name: "verifyCleanPlate") else {
+            throw StudioAssetError.invalid("Clean plate shader")
+        }
+        verifyPlatePipeline = try device.makeComputePipelineState(function: verifyPlate)
         let mesh = MTLRenderPipelineDescriptor()
         mesh.vertexFunction = library.makeFunction(name: "studioMeshVertex")
         mesh.fragmentFunction = library.makeFunction(name: "studioPBR")
@@ -792,7 +803,7 @@ final class MetalFramePipeline {
     /// Returns an uncommitted final command buffer. The caller may attach a drawable before commit.
     func encode(frame: VideoFrame?, target: MTLTexture, settings inputSettings: StudioRenderSettings,
                 metrics: RealtimeMetricsStore, now: Double, frameSourceID: UUID? = nil,
-                capture10Bit: Bool = false, savedMatte: MTLTexture? = nil,
+                capture10Bit: Bool = false, savedMatte: MTLTexture? = nil, enforceRealtimeGPUDeadline: Bool = true,
                 capture: ((MTLCommandBuffer, MTLTexture, MTLTexture?, MTLFence, TakeAuxiliaryFrame) -> Void)? = nil) throws -> MTLCommandBuffer {
         var resolvedSettings = inputSettings
         let aligned = inputSettings.poseAlignment.flatMap { alignment in
@@ -861,7 +872,7 @@ final class MetalFramePipeline {
         let importStart = CACurrentMediaTime()
         let imported = active ? frame.flatMap(importVideo) : nil
         let encoding = frame.flatMap { settings.inputEncoding.resolved(for: $0.colorMetadata) }
-        let gpuProtected = metrics.read().gpuProtected
+        let gpuProtected = enforceRealtimeGPUDeadline && metrics.read().gpuProtected
         let protection: OutputProtection = gpuProtected ? .gpuOverload : settings.trackingLost ? .trackingLost :
             !active ? .inputLost : unaligned ? .poseUnaligned : imported == nil ? .unsupportedFormat : encoding == nil ? .unknownColor : .normal
         metrics.recordProtection(protection)
@@ -946,12 +957,38 @@ final class MetalFramePipeline {
         let normalization = [videoParams.distortion,videoParams.intrinsics,videoParams.options,videoParams.range,videoParams.matrix]
             .flatMap { [$0.x,$0.y,$0.z,$0.w] } + [settings.greenThreshold,settings.greenSoftness,settings.temporalMatteStrength,
                 Float(frame.map { CVPixelBufferGetWidth($0.pixelBuffer) } ?? 0),Float(frame.map { CVPixelBufferGetHeight($0.pixelBuffer) } ?? 0)]
+        let plate = savedMatte == nil && (settings.chromaEnabled || debugView == .cleanPlate) ? settings.cleanPlate : nil
+        var plateState: CleanPlate.State? = plate == nil ? nil : (hasVideo ? .configurationMismatch : .unavailable)
+        var plateTexture: MTLTexture?
+        var plateReadback: TakeGPUReadback?
+        if let plate, let frame, let frameSourceID, let encoding, hasVideo,
+           settings.cleanPlateFixedCamera, videoParams.matrix.w == 0,
+           plate.matches(frame, binding: .init(sourceID: frameSourceID, settings: settings, frame: frame, encoding: encoding)) {
+            plateState = .unavailable
+            plateTexture = normalizedCleanPlate(plate, params: videoParams, on: conversion,
+                                                width: target.width, height: target.height)
+            if plateTexture != nil, let buffer = device.makeBuffer(length: MemoryLayout<UInt32>.size, options: .storageModeShared) {
+                plateReadback = .init(buffer: buffer)
+            }
+        } else if plate == nil {
+            normalizedPlate = nil
+        }
         let historyKey = frameSourceID.map { TemporalMattePolicy.Key(sourceID: $0,width: target.width,height: target.height,
             pixelFormat: frame.map { CVPixelBufferGetPixelFormatType($0.pixelBuffer) } ?? 0,normalization: normalization,
             quality: frame?.quality ?? .lost, sourceGeneration: frame?.telemetry.sourceGeneration) }
         var nextMattePolicy = matteHistoryPolicy
         let historyMode = nextMattePolicy.next(key: historyKey,sequence: frame?.identifier,captureTime: frame?.telemetry.captured,
             enabled: wantsMatteHistory && hasVideo && matteDepth == nil && personMatte == nil)
+        let usesMatteHistory = historyMode == .reset || historyMode == .blend
+        if plateReadback != nil && usesMatteHistory {
+            if unguidedMatteTexture?.width != target.width || unguidedMatteTexture?.height != target.height {
+                unguidedMatteTexture = try? texture(.r16Float, width: target.width, height: target.height, usage: [.shaderWrite])
+            }
+            if unguidedMatteTexture == nil { plateReadback = nil }
+        } else if plate == nil {
+            unguidedMatteTexture = nil
+        }
+        let unguidedMatte = plateReadback != nil && usesMatteHistory ? unguidedMatteTexture : nil
         metrics.recordTemporalMatte(historyMode)
         guard let normalizeEncoder = conversion.makeComputeCommandEncoder() else { throw StudioAssetError.invalid("normalize encoder") }
         normalizeEncoder.label = "Normalize + lens undistort + SDR decode"
@@ -1094,6 +1131,15 @@ final class MetalFramePipeline {
             case "matte":
                 guard let e = command.makeComputeCommandEncoder() else { throw StudioAssetError.invalid("matte encoder") }
                 e.label = "Explicit alpha matte"
+                if let plateReadback, let plateTexture {
+                    e.setComputePipelineState(verifyPlatePipeline)
+                    e.setTexture(videoTexture, index: 0)
+                    e.setTexture(plateTexture, index: 1)
+                    e.setBuffer(plateReadback.buffer, offset: 0, index: 0)
+                    e.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                    e.memoryBarrier(scope: .buffers)
+                }
                 e.setComputePipelineState(mattePipeline)
                 e.setTexture(videoTexture,index: 0); e.setTexture(matteTexture,index: 1)
                 e.setTexture(historyVideoTexture ?? fallback,index: 2)
@@ -1102,7 +1148,11 @@ final class MetalFramePipeline {
                 e.setTexture(matteDepth?.depth ?? fallback, index: 5)
                 e.setTexture(matteDepth?.confidence ?? depthConfidenceFallback, index: 6)
                 e.setTexture(personMatte?.texture ?? fallback, index: 7)
-                var guidance = UInt32((matteDepth == nil ? 0 : 1) | (personMatte == nil ? 0 : 2))
+                e.setTexture(plateTexture ?? fallback, index: 8)
+                e.setTexture(unguidedMatte ?? matteTexture, index: 9)
+                e.setBuffer(plateReadback?.buffer ?? inactiveOcclusionFlags, offset: 0, index: 4)
+                var guidance = UInt32((matteDepth == nil ? 0 : 1) | (personMatte == nil ? 0 : 2) |
+                    (unguidedMatte == nil ? 0 : 4))
                 e.setBytes(&videoParams, length: MemoryLayout<VideoParameters>.stride, index: 2)
                 e.setBytes(&guidance, length: MemoryLayout<UInt32>.stride, index: 3)
                 var key = SIMD4<Float>(settings.chromaEnabled ? 1 : 0,settings.greenThreshold,settings.greenSoftness,showTrimap ? 1 : 0)
@@ -1139,8 +1189,9 @@ final class MetalFramePipeline {
                     e.setFragmentTexture(occlusionDepth == nil ? shadowTexture : sceneDepth, index: 7)
                     e.setFragmentTexture(occlusionDepth?.depth ?? fallback, index: 8)
                     e.setFragmentTexture(occlusionDepth?.confidence ?? depthConfidenceFallback, index: 9)
+                    e.setFragmentTexture(plateTexture ?? fallback, index: 10)
                     let mode = debugView == .pose ? 0 : (CompositeDebugView.allCases.firstIndex(of: debugView) ?? 0)
-                    var options = SIMD4<Float>(Float(mode),blockOutput ? 1 : 0,settings.chromaEnabled ? 1 : 0,depthTextures == nil ? 0 : 1)
+                    var options = SIMD4<Float>(Float(mode),blockOutput ? 1 : 0,settings.chromaEnabled ? 1 : 0,(debugView == .cleanPlate ? plateTexture != nil : depthTextures != nil) ? 1 : 0)
                     e.setFragmentBytes(&options,length: MemoryLayout<SIMD4<Float>>.stride,index: 0)
                     let outputFlags = capture10Bit
                         ? (output === highPrecisionOutput ? occlusionFlags : nil)
@@ -1167,7 +1218,7 @@ final class MetalFramePipeline {
                     encoder.label = "Retain previous video and matte on GPU"
                     encoder.waitForFence(matteFence)
                     encoder.copy(from: videoTexture,to: historyVideoTexture)
-                    encoder.copy(from: matteTexture,to: historyMatteTexture)
+                    encoder.copy(from: unguidedMatte ?? matteTexture,to: historyMatteTexture)
                     encoder.endEncoding()
                 }
             default: break // Normalize is encoded in its isolated timing command buffer.
@@ -1176,6 +1227,10 @@ final class MetalFramePipeline {
         let timing = ConversionTiming(conversion)
         command.addCompletedHandler { completed in
             metrics.recordGPUCompletion(start: timing.buffer.gpuStartTime,end: completed.gpuEndTime,budget: settings.profile.gpuBudgetMilliseconds)
+        }
+        command.addCompletedHandler { [id = plate?.id, state = plateState, readback = plateReadback] completed in
+            let result = completed.status == .completed ? readback?.cleanPlateState ?? state : (id == nil ? nil : .unavailable)
+            metrics.recordCleanPlate(id: id, state: result)
         }
         matteHistoryPolicy = nextMattePolicy
         if let capture {
@@ -1192,12 +1247,36 @@ final class MetalFramePipeline {
                 lut: .init(reference: lut?.reference, applied: lut != nil && !blockOutput &&
                     (debugView == .composite || debugView == .pose)),
                 depthOcclusion: .init(state: occlusionState), depthSameARKitFrame: depth == nil ? nil : depthSameARKitFrame,
-                depthOcclusionReadback: occlusionFlags.map { .init(buffer: $0) })
+                depthOcclusionReadback: occlusionFlags.map { .init(buffer: $0) },
+                cleanPlateState: plateState, cleanPlateReadback: plateReadback)
             capture(command, highPrecisionOutput ?? target, hasVideo ? matteTexture : nil, matteFence, auxiliary)
         }
         localShadows.lastCommand = command
         localShadowCache = localShadows
         return command
+    }
+
+    private func normalizedCleanPlate(_ plate: CleanPlate, params: VideoParameters, on command: MTLCommandBuffer,
+                                      width: Int, height: Int) -> MTLTexture? {
+        if let cached = normalizedPlate, cached.id == plate.id, cached.texture.width == width,
+           cached.texture.height == height, cached.command.status != .notEnqueued, cached.command.status != .error { return cached.texture }
+        let frame = VideoFrame(identifier: 0, captureTime: .zero, hostReceiveTime: .zero,
+            colorMetadata: plate.source.color, pixelBuffer: plate.source.buffer, quality: .nominal)
+        guard let imported = importVideo(frame),
+              let output = try? texture(.rgba16Float, width: width, height: height, usage: [.shaderRead, .shaderWrite]),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        encoder.label = "Normalize clean plate"
+        encoder.setComputePipelineState(normalize)
+        encoder.setTexture(imported.textures.first, index: 0)
+        encoder.setTexture(imported.textures.last, index: 1)
+        encoder.setTexture(output, index: 2)
+        var parameters = params
+        encoder.setBytes(&parameters, length: MemoryLayout<VideoParameters>.stride, index: 0)
+        dispatch(encoder, pipeline: normalize, width: width, height: height)
+        encoder.endEncoding()
+        command.addCompletedHandler { _ in withExtendedLifetime(imported) {} }
+        normalizedPlate = (plate.id, output, command)
+        return output
     }
 
     private func compositeLUTTexture(_ lut: CompositeLUT?) throws -> MTLTexture {

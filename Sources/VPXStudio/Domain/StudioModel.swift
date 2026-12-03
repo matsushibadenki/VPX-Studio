@@ -168,7 +168,7 @@ final class StudioModel {
                 guard canStartCameraRecording, selectedSourceID == sourceID else { return }
                 let recorder = try CameraTakeRecorder(request: takeSnapshotRequest(recordingSourceID: sourceID), parent: directory,
                     sourceID: sourceID, composite: true, preserve10Bit: preserve10Bit,
-                    sceneSnapshot: TakeSceneSnapshot(scene: scene), compositeLUT: compositeLUT)
+                    sceneSnapshot: TakeSceneSnapshot(scene: scene), compositeLUT: compositeLUT, cleanPlate: cleanPlate)
                 let microphone = TakeMicrophone(recorder: recorder)
                 try await microphone.start()
                 guard recordingStartID == id, canStartCameraRecording, selectedSourceID == sourceID,
@@ -243,6 +243,51 @@ final class StudioModel {
     var qualityProfile = LiveQualityProfile.liveFast
     var inputEncoding = SDRInputEncoding.automatic
     var debugView = CompositeDebugView.composite
+    private(set) var cleanPlate: CleanPlate?
+    private(set) var cleanPlateState: CleanPlate.State?
+
+    var canCaptureCleanPlate: Bool {
+        canRestoreTakeScene && selectedTrackingNodeID == nil && selectedSourceID != nil
+    }
+
+    func captureCleanPlate() {
+        let snapshot = realtimeCore.latestVideoFrame.readSnapshot()
+        guard canCaptureCleanPlate, let id = snapshot.sourceID, id == selectedSourceID,
+              let frame = snapshot.frame, frame.quality == .nominal,
+              let encoding = inputEncoding.resolved(for: frame.colorMetadata) else { return }
+        let age = Double(DispatchTime.now().uptimeNanoseconds) / 1e9 - frame.hostReceiveTime.seconds
+        guard age.isFinite, (0...qualityProfile.inputTimeoutSeconds).contains(age) else { return }
+        do {
+            let binding = CleanPlate.CameraBinding(sourceID: id, settings: renderSettings, frame: frame, encoding: encoding)
+            cleanPlate = try CleanPlate(binding: binding, frame: frame)
+            cleanPlateState = nil
+        } catch {
+            assetImportError = error.localizedDescription
+        }
+    }
+
+    func clearCleanPlate() {
+        guard canRestoreTakeScene else { return }
+        cleanPlate = nil
+        cleanPlateState = nil
+        if debugView == .cleanPlate { debugView = .composite }
+    }
+
+    var cleanPlateSourceGeneration: UUID? {
+        realtimeCore.latestVideoFrame.read()?.telemetry.sourceGeneration
+    }
+
+    func restoreCleanPlate(_ plate: CleanPlate) throws {
+        let snapshot = realtimeCore.latestVideoFrame.readSnapshot()
+        guard canCaptureCleanPlate, let id = snapshot.sourceID, id == selectedSourceID,
+              let frame = snapshot.frame, let encoding = inputEncoding.resolved(for: frame.colorMetadata),
+              plate.matches(frame, binding: .init(sourceID: id, settings: renderSettings, frame: frame, encoding: encoding)) else {
+            throw StudioAssetError.invalid("Clean plate camera or calibration")
+        }
+        cleanPlate = plate
+        cleanPlateState = nil
+    }
+
     private(set) var compositeLUT: CompositeLUT?
     private(set) var isLoadingCompositeLUT = false
 
@@ -385,6 +430,10 @@ final class StudioModel {
         settings.temporalMatteEnabled = temporalMatteEnabled; settings.temporalMatteStrength = temporalMatteStrength
         settings.depthPreviewFarMeters = depthPreviewFarMeters
         settings.compositeLUT = compositeLUT
+        settings.cleanPlate = cleanPlate
+        settings.cleanPlateCalibrationID = calibrationProfile?.id
+        settings.cleanPlateCalibrationRevision = calibrationProfile?.revision
+        settings.cleanPlateFixedCamera = selectedTrackingNodeID == nil
         if let id = selectedSourceID,
            ClockFreshness.evaluate(lastAccepted: clockLastAccepted[id],now: DispatchTime.now().uptimeNanoseconds) == .current,
            let buffer = captureDepthBuffers[id], let packet = buffer.latest, let time = buffer.captureHostNanoseconds {
@@ -1112,6 +1161,7 @@ final class StudioModel {
         let metrics = realtimeCore.metrics.read()
         poseAlignmentTelemetry = metrics.poseAlignment
         temporalMatteMode = metrics.temporalMatteMode
+        cleanPlateState = metrics.cleanPlateID == cleanPlate?.id ? metrics.cleanPlateState : nil
         depthPreviewTelemetry = metrics.depthPreview
         pipelineMeasurements = metrics.pipeline
         inputFormatMeasurements = metrics.inputFormats

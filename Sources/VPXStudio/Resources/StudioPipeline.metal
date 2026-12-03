@@ -118,6 +118,29 @@ int2 previousMattePosition(int2 pixel, texture2d<float,access::read> video,
     return previousAlpha > 0.0 && previousAlpha < 1.0 ? match : pixel;
 }
 
+// Reference pixels near the perimeter must agree before the plate can guide the matte.
+kernel void verifyCleanPlate(texture2d<float, access::read> video [[texture(0)]],
+    texture2d<float, access::read> plate [[texture(1)]], device uint& matched [[buffer(0)]]) {
+    uint2 size = uint2(video.get_width(), video.get_height());
+    uint checked = 0, agreeing = 0;
+    for (uint side = 0; side < 4; ++side) {
+        for (uint i = 0; i < 8; ++i) {
+            float along = (float(i) + 0.5) / 8.0;
+            float across = side % 2 == 0 ? 0.08 : 0.92;
+            float2 uv = side < 2 ? float2(along, across) : float2(across, along);
+            uint2 point = min(uint2(uv * float2(size)), size - 1);
+            float4 reference = plate.read(point);
+            float4 current = video.read(point);
+            if (reference.a == 0 || current.a == 0 ||
+                reference.g - max(reference.r, reference.b) < 0.16 ||
+                current.g - max(current.r, current.b) < 0.12) continue;
+            ++checked;
+            agreeing += rgbDistance(current.rgb, reference.rgb) <= 0.045 ? 1 : 0;
+        }
+    }
+    matched = agreeing >= 8 && agreeing * 5 >= checked * 4 ? 1 : 0;
+}
+
 kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
     texture2d<float,access::write> matte [[texture(1)]],
     texture2d<float,access::read> previousVideo [[texture(2)]],
@@ -125,8 +148,11 @@ kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
     texture2d<float,access::write> trimap [[texture(4)]],
     texture2d<float,access::read> depth [[texture(5)]], texture2d<uint,access::read> confidence [[texture(6)]],
     texture2d<float,access::read> personMask [[texture(7)]],
+    texture2d<float,access::read> cleanPlate [[texture(8)]],
+    texture2d<float,access::write> unguidedMatte [[texture(9)]],
     constant float4& key [[buffer(0)]], constant float4& temporal [[buffer(1)]],
     constant VideoParameters& videoParams [[buffer(2)]], constant uint& guidance [[buffer(3)]],
+    device const uint& plateMatched [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= matte.get_width() || gid.y >= matte.get_height()) return;
     float4 color=video.read(gid);
@@ -197,6 +223,17 @@ kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
         if (previous.a > 0.0 && previousBase > 0.0 && previousBase < 1.0 && prior > 0.0 && prior < 1.0) {
             float motionScale = all(match == int2(gid)) ? 1.0 : 0.65;
             alpha=mix(alpha,prior,clamp(temporal.x,0.0,0.8)*confidence*motionScale);
+        }
+    }
+    if (guidance & 4) unguidedMatte.write(float4(alpha), gid);
+    if (boundary && plateMatched != 0) {
+        float4 reference = cleanPlate.read(gid);
+        float green = reference.g - max(reference.r, reference.b);
+        if (reference.a > 0.0 && green >= 0.16) {
+            float observedGreen = color.g - max(color.r, color.b);
+            float estimate = saturate(1.0 - observedGreen / green);
+            float confidence = 1.0 - smoothstep(0.25, 0.45, rgbDistance(color.rgb, reference.rgb));
+            alpha = mix(alpha, estimate, 0.35 * confidence);
         }
     }
     matte.write(float4(alpha),gid);
@@ -395,6 +432,7 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
     constant float4& depthParameters [[buffer(1)]], constant float4& lutMin [[buffer(2)]],
     constant float4& lutMax [[buffer(3)]], depth2d<float> sceneDepth [[texture(7)]],
     texture2d<float,access::read> liveDepth [[texture(8)]], texture2d<uint,access::read> liveConfidence [[texture(9)]],
+    texture2d<float> cleanPlate [[texture(10)]],
     constant VideoParameters& videoParams [[buffer(4)]], constant float2& projectionDepth [[buffer(5)]], device atomic_uint* occlusionFlags [[buffer(6)]]) {
     constexpr sampler s(filter::linear,address::clamp_to_edge);
     if (options.x == 4 || options.x == 5) {
@@ -424,6 +462,12 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
     if (options.x == 9) {
         constexpr sampler nearest(filter::nearest,address::clamp_to_edge);
         return float4(float3(trimap.sample(nearest,in.uv).r),1);
+    }
+    if (options.x == 10) {
+        if (in.uv.x < 0.5) return float4(clamp(foreground, 0.0, 1.0), 1);
+        if (options.w < 0.5) return float4(0.015, 0.015, 0.015, 1);
+        float4 reference = cleanPlate.sample(s, in.uv);
+        return float4(clamp(reference.rgb, 0.0, 1.0) * reference.a, 1);
     }
     if (options.x == 6 || options.x == 7) {
         float valid = video.sample(s,in.uv).a;

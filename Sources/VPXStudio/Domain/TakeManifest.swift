@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// Portable description of a take. Paths are relative to the take directory.
 struct TakeManifest: Codable, Equatable, Sendable {
@@ -20,7 +21,7 @@ struct TakeManifest: Codable, Equatable, Sendable {
 
     struct Asset: Codable, Equatable, Sendable {
         enum Role: String, Codable, Sendable {
-            case camera, composite, audio, matte, depth, pose, calibration, scene, color, diagnostics, lut, sourceFrames
+            case camera, composite, audio, matte, depth, pose, calibration, scene, color, diagnostics, lut, sourceFrames, cleanPlate
         }
         var role: Role
         var relativePath: String
@@ -67,6 +68,13 @@ struct TakeManifest: Codable, Equatable, Sendable {
             guard (-10_000...10_000).contains(audioSync.offsetMilliseconds),
                   assets.contains(where: { $0.role == .audio && $0.relativePath == audioSync.relativePath && $0.sha256 != nil }),
                   assets.contains(where: { $0.role == .composite && $0.relativePath == "composite.mov" && $0.sha256 != nil }) else {
+                throw ValidationError.invalidProvenance
+            }
+        }
+        let plates = assets.filter { $0.role == .cleanPlate }
+        if let plate = plates.first {
+            guard plates.count == 1, plate.relativePath == CleanPlate.path,
+                  provenance?.kind == .recording, assets.contains(where: { $0.role == .composite }) else {
                 throw ValidationError.invalidProvenance
             }
         }
@@ -145,6 +153,23 @@ struct TakeManifest: Codable, Equatable, Sendable {
         }
         guard let expected = asset.sha256 else { throw PlaybackError.unverified }
         let source = try Self.resolveAsset(asset, in: directory)
+        // A same-volume APFS clone keeps a stable snapshot without rewriting the entire track.
+        if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+            let snapshot = Asset(role: role, relativePath: destination.lastPathComponent)
+            do {
+                guard try Self.digest(of: snapshot, in: destination.deletingLastPathComponent()) == expected else {
+                    throw PlaybackError.modified
+                }
+                return
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
+        let cloneError = errno
+        guard [EXDEV, ENOTSUP, EINVAL, ENOSYS, EPERM].contains(cloneError) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(cloneError))
+        }
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
