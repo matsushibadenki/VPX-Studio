@@ -874,6 +874,34 @@ final class PhaseOneTests: XCTestCase {
         XCTAssertEqual(opaque.0[0],255)
     }
 
+    func testGPUDespillChangesGreenWithoutChangingAlpha() throws {
+        let edge = try image(color: 0xFF407040)
+        let opaque = try image(color: 0xFF405840)
+        var settings = StudioRenderSettings()
+        settings.chromaEnabled = true
+        settings.inputEncoding = .linear
+
+        settings.despillStrength = 0
+        let untreated = try render(edge, settings: settings).0
+        let opaqueUntreated = try render(opaque, settings: settings).0
+        settings.debugView = .matte
+        let alpha = try render(edge, settings: settings).0
+        XCTAssertTrue((1...254).contains(Int(alpha[0])))
+
+        settings.despillStrength = 1
+        XCTAssertEqual(try render(edge, settings: settings).0, alpha)
+        settings.debugView = .composite
+        let treated = try render(edge, settings: settings).0
+        XCTAssertLessThan(treated[1], untreated[1])
+        XCTAssertEqual(treated[0], untreated[0])
+        XCTAssertEqual(treated[2], untreated[2])
+        XCTAssertEqual(try render(opaque, settings: settings).0, opaqueUntreated)
+
+        settings.debugView = .matte
+        settings.greenSoftness = 0.35
+        XCTAssertNotEqual(try render(edge, settings: settings).0, alpha)
+    }
+
     func testGPUYUV8And10BitShareLimitedRangeConversion() throws {
         let eight = try render(image(color: 0,yuvTenBit: false))
         let ten = try render(image(color: 0,yuvTenBit: true))

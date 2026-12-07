@@ -306,14 +306,21 @@ actor TakeReviewService {
         let scoped = directory.startAccessingSecurityScopedResource()
         defer { if scoped { directory.stopAccessingSecurityScopedResource() } }
         let rows = try loadFrameIndex(directory: directory, manifest: manifest)
-        guard rows.indices.contains(frameIndex), let index = rows[frameIndex].originalVideo else { return nil }
+        guard rows.indices.contains(frameIndex) else { return nil }
+        let row = rows[frameIndex]
+        guard let source = try loadOriginalFrame(directory: directory, manifest: manifest, row: row) else { return nil }
+        return (source, row)
+    }
+
+    func loadOriginalFrame(directory: URL, manifest: TakeManifest, row: TakeAuxiliaryTracks.Row) throws -> TakeSourceFrame? {
+        guard let index = row.originalVideo else { return nil }
         let layout = try TakeSourceFrame.layout(width: index.width, height: index.height, format: index.format)
         let size = layout.reduce(0) { $0 + $1.rowBytes * $1.rows }
         let end = index.range.offset.addingReportingOverflow(UInt64(size))
         guard index.range.length == size, !end.overflow else { throw StudioAssetError.invalid("Take source range") }
         let data = try manifest.verifiedAssetData(relativePath: TakeSourceFrame.path, role: .sourceFrames, in: directory,
             maximumSize: size, byteRange: index.range.offset..<end.partialValue)
-        return (try TakeSourceFrame.decode(index, data: data), rows[frameIndex])
+        return try TakeSourceFrame.decode(index, data: data)
     }
 
     func loadPlaybackIndex(directory: URL, manifest: TakeManifest) throws
@@ -335,7 +342,9 @@ actor TakeReviewService {
             let row = try decoder.decode(TakeAuxiliaryTracks.Row.self, from: Data(line))
             let time = CMTime(value: row.ptsValue, timescale: row.ptsTimescale)
             guard row.frameIndex == rows.count, time.isNumeric, time >= .zero,
-                  !previous.isNumeric || time > previous else { throw StudioAssetError.invalid("Take frame index") }
+                  !previous.isNumeric || time > previous, row.chromaKey?.isValid != false else {
+                throw StudioAssetError.invalid("Take frame index")
+            }
             rows.append(row)
             previous = time
         }

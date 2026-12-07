@@ -244,21 +244,50 @@ struct StudioView: View {
             )
                 .clipShape(.rect(cornerRadius: 10))
                 .padding(12)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(String(format: "%.1f fps · GPU %.2f ms",studio.frameRate,studio.gpuFrameMilliseconds))
-                if studio.debugView == .pose && !isProduction {
-                    posePreviewOverlay
+            if studio.debugView == .keyComparison && studio.mode == .rehearse && !isProduction {
+                keyComparisonLabels
+                    .padding(12)
+                    .allowsHitTesting(false)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(String(format: "%.1f fps · GPU %.2f ms",studio.frameRate,studio.gpuFrameMilliseconds))
+                    if studio.debugView == .pose && !isProduction {
+                        posePreviewOverlay
+                    }
+                    if studio.outputProtection != .normal {
+                        Label(localization.text(studio.outputProtection.localizationKey),systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
                 }
-                if studio.outputProtection != .normal {
-                    Label(localization.text(studio.outputProtection.localizationKey),systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                }
+                .font(.caption.monospaced()).foregroundStyle(.white)
+                .padding(8).background(.black.opacity(0.7),in: RoundedRectangle(cornerRadius: 8)).padding(24)
             }
-            .font(.caption.monospaced()).foregroundStyle(.white)
-            .padding(8).background(.black.opacity(0.7),in: RoundedRectangle(cornerRadius: 8)).padding(24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 0)
+    }
+
+    private var keyComparisonLabels: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width / 2
+            let height = geometry.size.height / 2
+            comparisonLabel(.videoPass).offset(x: 8, y: 8)
+            comparisonLabel(.cleanPlateAsset, missing: studio.cleanPlate == nil).offset(x: width + 8, y: 8)
+            comparisonLabel(.mattePass).offset(x: 8, y: height + 8)
+            comparisonLabel(.compositePass).offset(x: width + 8, y: height + 8)
+        }
+    }
+
+    private func comparisonLabel(_ key: LocalizationKey, missing: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(localization.text(key))
+            if missing {
+                Image(systemName: "photo")
+                    .accessibilityLabel(localization.text(.takeMissing))
+            }
+        }
+        .font(.caption).foregroundStyle(.white)
+        .padding(5).background(.black.opacity(0.7), in: .rect(cornerRadius: 5))
     }
 
     @ViewBuilder
@@ -331,6 +360,9 @@ struct StudioView: View {
                 Text(localization.text(.depthConfidencePass)).tag(CompositeDebugView.depthConfidence)
                 Text(localization.text(.lensComparisonPass)).tag(CompositeDebugView.lensCorrection)
                 Text(localization.text(.colorComparisonPass)).tag(CompositeDebugView.colorConversion)
+                if studio.mode == .rehearse {
+                    Text(localization.text(.keyComparison)).tag(CompositeDebugView.keyComparison)
+                }
                 Text(localization.text(.posePreviewPass)).tag(CompositeDebugView.pose)
                 if studio.cleanPlate != nil {
                     Text(localization.text(.cleanPlateComparison)).tag(CompositeDebugView.cleanPlate)
@@ -494,12 +526,20 @@ struct StudioView: View {
                 value: $studio.chromaGreenThreshold,
                 range: 0.02...0.45
             )
+            .disabled(!studio.chromaKeyEnabled)
             chromaControl(
                 localization.text(.edgeSoftness),
                 value: $studio.chromaGreenSoftness,
                 range: 0.01...0.45
             )
             .disabled(!studio.chromaKeyEnabled)
+            chromaControl(
+                localization.text(.despillStrength),
+                value: $studio.chromaDespillStrength,
+                range: ChromaKeySettings.despillRange
+            )
+            .disabled(!studio.chromaKeyEnabled)
+            .help(localization.text(.despillStrengthHelp))
             HStack {
                 Toggle(localization.text(.temporalMatte), isOn: $studio.temporalMatteEnabled)
                     .disabled(!studio.chromaKeyEnabled || isProduction)
@@ -662,7 +702,7 @@ struct StudioView: View {
                 Text(value.wrappedValue, format: .number.precision(.fractionLength(2)))
                     .font(.caption.monospacedDigit())
             }
-            Slider(value: value, in: range)
+            Slider(value: value, in: range).accessibilityLabel(title)
         }
     }
 

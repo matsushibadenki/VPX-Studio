@@ -53,6 +53,8 @@ final class StudioModel {
             if mode == .live || mode == .record {
                 guard productionBlockerKey == nil else { mode = oldValue; return }
                 debugView = .composite
+            } else if mode != .rehearse && debugView == .keyComparison {
+                debugView = .composite
             }
         }
     }
@@ -230,6 +232,7 @@ final class StudioModel {
     var chromaKeyEnabled = false
     var chromaGreenThreshold: Float = 0.12
     var chromaGreenSoftness: Float = 0.20
+    var chromaDespillStrength = ChromaKeySettings.defaultDespillStrength
     var depthOcclusionEnabled = false
     var personMatteEnabled = false
     var temporalMatteEnabled = false
@@ -318,6 +321,7 @@ final class StudioModel {
         chromaKeyEnabled = settings.chromaEnabled
         chromaGreenThreshold = settings.greenThreshold
         chromaGreenSoftness = settings.greenSoftness
+        chromaDespillStrength = settings.chromaKey.despillStrength
         temporalMatteEnabled = settings.temporalMatteEnabled ?? false
         temporalMatteStrength = settings.temporalMatteStrength ?? 0.5
         personMatteEnabled = settings.personMatteEnabled ?? false
@@ -426,7 +430,10 @@ final class StudioModel {
         settings.profile = qualityProfile; settings.inputEncoding = inputEncoding; settings.debugView = debugView
         settings.depthOcclusionEnabled = depthOcclusionEnabled
         settings.personMatteEnabled = personMatteEnabled
-        settings.chromaEnabled = chromaKeyEnabled; settings.greenThreshold = chromaGreenThreshold; settings.greenSoftness = chromaGreenSoftness
+        settings.chromaEnabled = chromaKeyEnabled
+        settings.greenThreshold = chromaGreenThreshold
+        settings.greenSoftness = chromaGreenSoftness
+        settings.despillStrength = chromaDespillStrength
         settings.temporalMatteEnabled = temporalMatteEnabled; settings.temporalMatteStrength = temporalMatteStrength
         settings.depthPreviewFarMeters = depthPreviewFarMeters
         settings.compositeLUT = compositeLUT
@@ -1315,6 +1322,7 @@ final class StudioModel {
                 cameraWorldFromCamera: (0..<4).flatMap { [cameraTransform[$0].x,cameraTransform[$0].y,cameraTransform[$0].z,cameraTransform[$0].w] },
                 focusDistanceMeters: focusDistanceMeters,
                 chromaEnabled: chromaKeyEnabled,greenThreshold: chromaGreenThreshold,greenSoftness: chromaGreenSoftness,
+                despillStrength: chromaDespillStrength,
                 temporalMatteEnabled: temporalMatteEnabled,temporalMatteStrength: temporalMatteStrength,
                 depthPreviewFarMeters: depthPreviewFarMeters, personMatteEnabled: personMatteEnabled,
                 depthOcclusionEnabled: depthOcclusionEnabled),

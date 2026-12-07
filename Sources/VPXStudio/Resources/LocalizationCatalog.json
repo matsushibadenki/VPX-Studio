@@ -58,6 +58,7 @@
         "solveCheckerboard": "ターゲット対応点で姿勢校正", "checkerboardHelp": "選択入力の内部校正を読み込み、校正ツールが検出したチェッカーボードまたはAprilTagの対応点JSONを取り込みます。姿勢を計算したら新しい版を保存し、追跡Nodeはステージを再固定します。", "checkerboardSolving": "カメラ姿勢を計算中", "checkerboardInvalid": "対応点・寸法・日時・ボード姿勢を確認してください", "checkerboardIntrinsicsMismatch": "カメラ・レンズ・内部校正の寸法・フォーカス条件を確認してください", "checkerboardDegenerate": "対応点が退化しているか、安定した姿勢を求められません", "checkerboardResidualRejected": "再投影残差が許容値を超えています", "checkerboardMaximumResidual": "最大再投影残差", "checkerboardMeasured": "ターゲット対応点から姿勢算出",
         "takeDepthSourceFrame": "深度フレーム", "takeDepthOffset": "取得時刻差（深度 − 映像）", "takeDepthNearbyFrame": "近傍フレームの深度", "takeDepthFrameMatchUnknown": "取得フレームの一致は未記録",
         "captureCleanPlate": "背景を取得",
+        "keyComparison": "キー合成を比較", "keyComparisonFailed": "比較フレームを読み込めません", "takeRecordedComposite": "収録済み合成",
         "cleanPlateComparison": "入力と背景を比較", "cleanPlateComparisonHelp": "左は現在の入力、右は取得済みの背景です。",
         "captureCleanPlateHelp": "固定カメラで被写体のいないグリーンバックを撮り、クロマキーを補助します。",
         "clearCleanPlate": "背景を解除",
@@ -109,7 +110,8 @@
         "diagnosticsHistory": "診断履歴", "noEvents": "履歴なし", "close": "閉じる", "discardedEvents": "保持上限による破棄", "clock": "時刻同期",
         "stateCurrent": "正常", "stateStale": "期限切れ", "stateUnmeasured": "未計測", "stateLost": "喪失", "stateDegraded": "品質低下", "stateEstimated": "推定",
         "exportDiagnostics": "診断レポートを書き出す", "diagnosticsExportFailed": "診断レポートを書き出せませんでした",
-        "ready": "準備完了", "recording": "収録中", "metalFrameGraph": "Metal Frame Graph", "greenThreshold": "緑のしきい値", "edgeSoftness": "エッジのソフトネス",
+        "ready": "準備完了", "recording": "収録中", "metalFrameGraph": "Metal Frame Graph", "greenThreshold": "緑のしきい値", "edgeSoftness": "α境界のソフトネス",
+        "despillStrength": "緑かぶり除去", "despillStrengthHelp": "半透明の縁に残る緑を抑えます。αはそのまま保ちます。0で無効、1で標準の強度です。",
         "language": "言語", "appearance": "表示モード", "system": "システム設定", "light": "ライト", "dark": "ダーク", "noInput": "入力なし", "noConnectedDevices": "接続中のデバイスはありません", "connecting": "接続中", "connected": "接続済み", "disconnected": "切断", "primaryCamera": "メインカメラ", "startIPhonePairing": "iPhoneペアリングを開始", "pairIPhone": "iPhoneをペアリング", "scanQRCode": "iPhoneでQRコードをスキャン", "verificationCode": "確認コード", "pairingInstructions": "iPhone Capture NodeでQRコードを読み取り、両端末の確認コードが一致することを確認してください。", "stopPairing": "ペアリングを停止",
         "preparingMetalRenderer": "Metalレンダラーを準備中", "metalPreviewActive": "Metalプレビューが有効", "previewStopped": "プレビューを停止", "cameraAccessNotGranted": "カメラへのアクセスが許可されていません", "liveCameraPreviewActive": "ライブカメラプレビューが有効"
       }
@@ -172,6 +174,7 @@
         "solveCheckerboard": "Calibrate Pose from Target Points", "checkerboardHelp": "Load intrinsics for the selected input, then import checkerboard or AprilTag points from the calibration tool. Save the new revision and re-anchor tracked nodes after solving.", "checkerboardSolving": "Solving camera pose", "checkerboardInvalid": "Check corners, dimensions, dates and board pose", "checkerboardIntrinsicsMismatch": "Check camera, lens, intrinsic image size and focus configuration", "checkerboardDegenerate": "Degenerate points or unstable pose", "checkerboardResidualRejected": "Reprojection residual exceeds the limit", "checkerboardMaximumResidual": "Maximum reprojection residual", "checkerboardMeasured": "Pose solved from target points",
         "takeDepthSourceFrame": "Depth frame", "takeDepthOffset": "Capture time offset (depth minus video)", "takeDepthNearbyFrame": "Depth from a nearby frame", "takeDepthFrameMatchUnknown": "Frame match not recorded",
         "captureCleanPlate": "Capture clean plate",
+        "keyComparison": "Compare key and composite", "keyComparisonFailed": "Could not load the comparison frame", "takeRecordedComposite": "Recorded composite",
         "cleanPlateComparison": "Compare input and clean plate", "cleanPlateComparisonHelp": "Current input on the left and the captured background on the right.",
         "captureCleanPlateHelp": "Capture the empty green screen with a fixed camera to guide the chroma key.",
         "clearCleanPlate": "Remove clean plate",
@@ -223,7 +226,8 @@
         "diagnosticsHistory": "Diagnostics history", "noEvents": "No events", "close": "Close", "discardedEvents": "Discarded by retention limit", "clock": "Clock synchronization",
         "stateCurrent": "Healthy", "stateStale": "Expired", "stateUnmeasured": "Unmeasured", "stateLost": "Lost", "stateDegraded": "Degraded", "stateEstimated": "Estimated",
         "exportDiagnostics": "Export diagnostics report", "diagnosticsExportFailed": "Could not export diagnostics report",
-        "ready": "Ready", "recording": "Recording", "metalFrameGraph": "Metal Frame Graph", "greenThreshold": "Green threshold", "edgeSoftness": "Edge softness",
+        "ready": "Ready", "recording": "Recording", "metalFrameGraph": "Metal Frame Graph", "greenThreshold": "Green threshold", "edgeSoftness": "Alpha edge softness",
+        "despillStrength": "Green spill removal", "despillStrengthHelp": "Reduces green spill at translucent edges while preserving alpha. 0 disables it and 1 applies the standard strength.",
         "language": "Language", "appearance": "Appearance", "system": "System", "light": "Light", "dark": "Dark", "noInput": "No input", "noConnectedDevices": "No connected devices", "connecting": "Connecting", "connected": "Connected", "disconnected": "Disconnected", "primaryCamera": "Primary camera", "startIPhonePairing": "Start iPhone Pairing", "pairIPhone": "Pair iPhone", "scanQRCode": "Scan the QR Code on iPhone", "verificationCode": "Verification Code", "pairingInstructions": "Scan the QR code in Capture Node, then confirm that both devices show the same verification code.", "stopPairing": "Stop Pairing",
         "preparingMetalRenderer": "Preparing Metal renderer", "metalPreviewActive": "Metal preview active", "previewStopped": "Preview stopped", "cameraAccessNotGranted": "Camera access was not granted", "liveCameraPreviewActive": "Live camera preview active"
       }
@@ -286,6 +290,7 @@
         "solveCheckerboard": "从标靶对应点校准姿态", "checkerboardHelp": "加载所选输入的内参，再导入校准工具生成的棋盘格或 AprilTag 对应点 JSON。求得姿态后保存新版本并重新固定跟踪节点。", "checkerboardSolving": "正在计算相机姿态", "checkerboardInvalid": "请检查对应点、尺寸、日期和棋盘姿态", "checkerboardIntrinsicsMismatch": "请检查相机、镜头、内参图像尺寸和对焦配置", "checkerboardDegenerate": "对应点退化或姿态不稳定", "checkerboardResidualRejected": "重投影残差超过允许值", "checkerboardMaximumResidual": "最大重投影残差", "checkerboardMeasured": "已从标靶对应点求得姿态",
         "takeDepthSourceFrame": "深度帧", "takeDepthOffset": "采集时间差（深度减视频）", "takeDepthNearbyFrame": "来自邻近帧的深度", "takeDepthFrameMatchUnknown": "未记录帧匹配状态",
         "captureCleanPlate": "采集干净底板",
+        "keyComparison": "比较色键与合成", "keyComparisonFailed": "无法加载比较帧", "takeRecordedComposite": "已录制合成",
         "cleanPlateComparison": "比较输入和底板", "cleanPlateComparisonHelp": "左侧是当前输入，右侧是已采集的背景。",
         "captureCleanPlateHelp": "固定相机采集无主体的绿幕画面，以辅助色键抠像。",
         "clearCleanPlate": "移除干净底板",
@@ -337,7 +342,8 @@
         "diagnosticsHistory": "诊断历史", "noEvents": "暂无记录", "close": "关闭", "discardedEvents": "因保留上限丢弃", "clock": "时钟同步",
         "stateCurrent": "正常", "stateStale": "已过期", "stateUnmeasured": "未测量", "stateLost": "丢失", "stateDegraded": "质量下降", "stateEstimated": "估计",
         "exportDiagnostics": "导出诊断报告", "diagnosticsExportFailed": "无法导出诊断报告",
-        "ready": "就绪", "recording": "录制中", "metalFrameGraph": "Metal帧图", "greenThreshold": "绿色阈值", "edgeSoftness": "边缘柔化",
+        "ready": "就绪", "recording": "录制中", "metalFrameGraph": "Metal帧图", "greenThreshold": "绿色阈值", "edgeSoftness": "α 边缘柔化",
+        "despillStrength": "去除绿溢色", "despillStrengthHelp": "抑制半透明边缘的绿溢色，保留原有 α。0 为关闭，1 为标准强度。",
         "language": "语言", "appearance": "外观", "system": "跟随系统", "light": "浅色", "dark": "深色", "noInput": "无输入", "noConnectedDevices": "没有已连接的设备", "connecting": "正在连接", "connected": "已连接", "disconnected": "已断开", "primaryCamera": "主摄像机", "startIPhonePairing": "开始iPhone配对", "pairIPhone": "配对iPhone", "scanQRCode": "请在iPhone上扫描二维码", "verificationCode": "确认代码", "pairingInstructions": "请在Capture Node中扫描二维码，并确认两台设备显示相同的确认代码。", "stopPairing": "停止配对",
         "preparingMetalRenderer": "正在准备Metal渲染器", "metalPreviewActive": "Metal预览已启用", "previewStopped": "预览已停止", "cameraAccessNotGranted": "未授予相机访问权限", "liveCameraPreviewActive": "实时相机预览已启用"
       }

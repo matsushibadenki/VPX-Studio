@@ -90,19 +90,7 @@ extension TakeReviewService {
                 case .depth: try slice(depths, range)
                 }
             }, consume: { target, time in
-                let width = target.width, height = target.height
-                var bytes = Data(count: width * height * 4)
-                bytes.withUnsafeMutableBytes {
-                    target.getBytes($0.baseAddress!, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-                }
-                guard let provider = CGDataProvider(data: bytes as CFData),
-                      let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                          bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                          bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)],
-                          provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
-                    throw StudioAssetError.invalid("Take preview image")
-                }
-                frames.append(.init(seconds: CMTimeGetSeconds(time - firstTime), image: image))
+                frames.append(.init(seconds: CMTimeGetSeconds(time - firstTime), image: try takePreviewImage(target)))
             })
         return .init(frames: frames)
     }
@@ -260,7 +248,7 @@ extension TakeReviewService {
                 settings.camera.lens.focusDistanceMeters = config.focusDistanceMeters
                 settings.camera.lens.radialDistortionK1 = config.radialDistortionK1
                 settings.inputEncoding = row.colorConversion?.applied ?? config.inputEncoding
-                settings.chromaEnabled = config.chromaEnabled
+                settings.chromaKey = row.chromaKey ?? config.chromaKey
                 settings.depthOcclusionEnabled = config.depthOcclusionEnabled ?? false
                 settings.compositeLUT = row.lut?.applied == true ? lut : nil
                 let time = CMTime(value: row.ptsValue, timescale: row.ptsTimescale)

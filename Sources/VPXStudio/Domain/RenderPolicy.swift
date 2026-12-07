@@ -35,9 +35,25 @@ enum SDRInputEncoding: String, CaseIterable, Codable {
 }
 
 enum CompositeDebugView: String, CaseIterable, Codable { case composite, scene, video, matte, depth, depthConfidence
-    case lensCorrection, colorConversion, pose, trimap, cleanPlate
+    case lensCorrection, colorConversion, pose, trimap, cleanPlate, keyComparison
 }
 enum OutputProtection: String, Codable { case normal, inputLost, trackingLost, poseUnaligned, gpuOverload, unknownColor, unsupportedFormat }
+
+struct ChromaKeySettings: Codable, Equatable, Sendable {
+    static let defaultDespillStrength: Float = 1
+    static let despillRange: ClosedRange<Float> = 0...1
+
+    let enabled: Bool
+    let greenThreshold: Float
+    let greenSoftness: Float
+    let despillStrength: Float
+
+    var isValid: Bool {
+        (0.02...0.45).contains(greenThreshold) &&
+            (0.01...0.45).contains(greenSoftness) &&
+            Self.despillRange.contains(despillStrength)
+    }
+}
 
 struct RenderConfiguration: Codable {
     let sceneName: String
@@ -53,16 +69,20 @@ struct RenderConfiguration: Codable {
     let chromaEnabled: Bool
     let greenThreshold: Float
     let greenSoftness: Float
+    var despillStrength: Float?
     var temporalMatteEnabled: Bool?
     var temporalMatteStrength: Float?
     var depthPreviewFarMeters: Float?
     var personMatteEnabled: Bool?
     var depthOcclusionEnabled: Bool?
 
+    var chromaKey: ChromaKeySettings {
+        .init(enabled: chromaEnabled, greenThreshold: greenThreshold, greenSoftness: greenSoftness,
+              despillStrength: despillStrength ?? ChromaKeySettings.defaultDespillStrength)
+    }
+
     var canRestoreCompositeSettings: Bool {
-        (0.02...0.45).contains(greenThreshold) &&
-            (0.01...0.45).contains(greenSoftness) &&
-            (temporalMatteStrength.map { (0...0.8).contains($0) } ?? true)
+        chromaKey.isValid && (temporalMatteStrength.map { (0...0.8).contains($0) } ?? true)
     }
 }
 

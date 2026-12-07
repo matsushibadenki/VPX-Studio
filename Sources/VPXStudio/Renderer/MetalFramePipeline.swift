@@ -13,6 +13,22 @@ struct StudioRenderSettings: Sendable {
     var personMatte: PersonMatteMask?
     var greenThreshold: Float = 0.12
     var greenSoftness: Float = 0.2
+    var despillStrength = ChromaKeySettings.defaultDespillStrength
+
+    var chromaKey: ChromaKeySettings {
+        get {
+            let strength = ChromaKeySettings.despillRange.contains(despillStrength)
+                ? despillStrength : ChromaKeySettings.defaultDespillStrength
+            return .init(enabled: chromaEnabled, greenThreshold: greenThreshold, greenSoftness: greenSoftness,
+                         despillStrength: strength)
+        }
+        set {
+            chromaEnabled = newValue.enabled
+            greenThreshold = newValue.greenThreshold
+            greenSoftness = newValue.greenSoftness
+            despillStrength = newValue.despillStrength
+        }
+    }
     var temporalMatteEnabled = false
     var temporalMatteStrength: Float = 0.5
     var trackingLost = false
@@ -34,6 +50,10 @@ private struct VideoParameters {
     var options: SIMD4<Float>
     var range: SIMD4<Float>
     var matrix: SIMD4<Float>
+}
+private struct CleanPlateGuidance {
+    var matched: UInt32 = 0
+    var greenScale: Float = 1
 }
 private struct SceneParameters {
     var viewProjection: simd_float4x4
@@ -818,6 +838,7 @@ final class MetalFramePipeline {
             }
         }
         let settings = resolvedSettings
+        let chromaKey = settings.chromaKey
         let debugView = settings.protectMissingInput ? CompositeDebugView.composite : settings.debugView
         let showTrimap = debugView == .trimap
         if showTrimap {
@@ -891,24 +912,12 @@ final class MetalFramePipeline {
                                        budget: settings.profile.textureImportBudgetMilliseconds)
         }
         let c = settings.camera.calibration
-        var videoParams = VideoParameters(distortion: SIMD4(c?.k1 ?? settings.camera.lens.radialDistortionK1,c?.k2 ?? 0,c?.k3 ?? 0,c?.p1 ?? 0),
-            intrinsics: SIMD4((c?.cx ?? 0.5)/(c?.imageWidth ?? 1),(c?.cy ?? 0.5)/(c?.imageHeight ?? 1),
-                              (c?.fx ?? 1)/(c?.imageWidth ?? 1),(c?.fy ?? 1)/(c?.imageHeight ?? 1)),
-            options: SIMD4(c?.p2 ?? 0,Float(encoding?.shaderCode ?? 3),hasVideo ? 1 : 0,imported?.isYUV == true ? 1 : 0),
-            range: SIMD4(0,1,0.5,1), matrix: SIMD4(0.2126,0.0722,1,0))
-        if let imported, imported.isYUV {
-            let maximum: Float = imported.isTenBit ? 1023 : 255
-            let multiplier: Float = imported.isTenBit ? 4 : 1
-            videoParams.range = imported.isFullRange ? SIMD4(0,1,128*multiplier/maximum,1) :
-                SIMD4(16*multiplier/maximum,maximum/(219*multiplier),128*multiplier/maximum,maximum/(224*multiplier))
-            videoParams.matrix.z = imported.isTenBit ? 65535/(64*1023) : 1
-            if frame?.colorMetadata.yCbCrMatrix == "ITU_R_601_4" { videoParams.matrix.x = 0.299; videoParams.matrix.y = 0.114 }
-            if frame?.colorMetadata.yCbCrMatrix == "ITU_R_2020" { videoParams.matrix.x = 0.2627; videoParams.matrix.y = 0.0593 }
-        }
+        var videoParams = videoParameters(camera: settings.camera, frame: frame, imported: imported,
+            encoding: encoding, hasVideo: hasVideo)
         // Debug comparisons use the same imported texture and conversion pass.
         if debugView == .lensCorrection { videoParams.matrix.w = 1 }
         if debugView == .colorConversion { videoParams.matrix.w = 2 }
-        let compositeView = debugView == .composite || debugView == .pose
+        let compositeView = debugView == .composite || debugView == .pose || debugView == .keyComparison
         let wantsOcclusion = settings.depthOcclusionEnabled && compositeView && aligned != nil &&
             c.map { calibration in
                 guard let frame else { return false }
@@ -957,20 +966,32 @@ final class MetalFramePipeline {
         let normalization = [videoParams.distortion,videoParams.intrinsics,videoParams.options,videoParams.range,videoParams.matrix]
             .flatMap { [$0.x,$0.y,$0.z,$0.w] } + [settings.greenThreshold,settings.greenSoftness,settings.temporalMatteStrength,
                 Float(frame.map { CVPixelBufferGetWidth($0.pixelBuffer) } ?? 0),Float(frame.map { CVPixelBufferGetHeight($0.pixelBuffer) } ?? 0)]
-        let plate = savedMatte == nil && (settings.chromaEnabled || debugView == .cleanPlate) ? settings.cleanPlate : nil
+        let showsPlate = debugView == .cleanPlate || debugView == .keyComparison
+        let plate = savedMatte == nil && (settings.chromaEnabled || showsPlate) ? settings.cleanPlate : nil
         var plateState: CleanPlate.State? = plate == nil ? nil : (hasVideo ? .configurationMismatch : .unavailable)
         var plateTexture: MTLTexture?
         var plateReadback: TakeGPUReadback?
-        if let plate, let frame, let frameSourceID, let encoding, hasVideo,
-           settings.cleanPlateFixedCamera, videoParams.matrix.w == 0,
-           plate.matches(frame, binding: .init(sourceID: frameSourceID, settings: settings, frame: frame, encoding: encoding)) {
-            plateState = .unavailable
-            plateTexture = normalizedCleanPlate(plate, params: videoParams, on: conversion,
-                                                width: target.width, height: target.height)
-            if plateTexture != nil, let buffer = device.makeBuffer(length: MemoryLayout<UInt32>.size, options: .storageModeShared) {
-                plateReadback = .init(buffer: buffer)
+        if let plate {
+            let canGuide: Bool
+            if let frame, let frameSourceID, let encoding, hasVideo, settings.cleanPlateFixedCamera, videoParams.matrix.w == 0 {
+                canGuide = settings.chromaEnabled && plate.matches(frame,
+                    binding: .init(sourceID: frameSourceID, settings: settings, frame: frame, encoding: encoding))
+            } else {
+                canGuide = false
             }
-        } else if plate == nil {
+            if showsPlate || canGuide {
+                plateTexture = normalizedCleanPlate(plate, on: conversion, width: target.width, height: target.height)
+            }
+            if canGuide {
+                plateState = .unavailable
+                if plateTexture != nil,
+                   let buffer = device.makeBuffer(length: MemoryLayout<CleanPlateGuidance>.stride, options: .storageModeShared) {
+                    plateReadback = .init(buffer: buffer)
+                }
+            } else if showsPlate && !settings.chromaEnabled {
+                plateState = nil
+            }
+        } else {
             normalizedPlate = nil
         }
         let historyKey = frameSourceID.map { TemporalMattePolicy.Key(sourceID: $0,width: target.width,height: target.height,
@@ -1150,7 +1171,12 @@ final class MetalFramePipeline {
                 e.setTexture(personMatte?.texture ?? fallback, index: 7)
                 e.setTexture(plateTexture ?? fallback, index: 8)
                 e.setTexture(unguidedMatte ?? matteTexture, index: 9)
-                e.setBuffer(plateReadback?.buffer ?? inactiveOcclusionFlags, offset: 0, index: 4)
+                if let plateReadback {
+                    e.setBuffer(plateReadback.buffer, offset: 0, index: 4)
+                } else {
+                    var noPlate = CleanPlateGuidance()
+                    e.setBytes(&noPlate, length: MemoryLayout<CleanPlateGuidance>.stride, index: 4)
+                }
                 var guidance = UInt32((matteDepth == nil ? 0 : 1) | (personMatte == nil ? 0 : 2) |
                     (unguidedMatte == nil ? 0 : 4))
                 e.setBytes(&videoParams, length: MemoryLayout<VideoParameters>.stride, index: 2)
@@ -1191,7 +1217,9 @@ final class MetalFramePipeline {
                     e.setFragmentTexture(occlusionDepth?.confidence ?? depthConfidenceFallback, index: 9)
                     e.setFragmentTexture(plateTexture ?? fallback, index: 10)
                     let mode = debugView == .pose ? 0 : (CompositeDebugView.allCases.firstIndex(of: debugView) ?? 0)
-                    var options = SIMD4<Float>(Float(mode),blockOutput ? 1 : 0,settings.chromaEnabled ? 1 : 0,(debugView == .cleanPlate ? plateTexture != nil : depthTextures != nil) ? 1 : 0)
+                    let hasDebugTexture = showsPlate ? plateTexture != nil : depthTextures != nil
+                    var options = SIMD4<Float>(Float(mode), blockOutput ? 1 : 0,
+                        chromaKey.enabled ? chromaKey.despillStrength : 0, hasDebugTexture ? 1 : 0)
                     e.setFragmentBytes(&options,length: MemoryLayout<SIMD4<Float>>.stride,index: 0)
                     let outputFlags = capture10Bit
                         ? (output === highPrecisionOutput ? occlusionFlags : nil)
@@ -1248,7 +1276,7 @@ final class MetalFramePipeline {
                     (debugView == .composite || debugView == .pose)),
                 depthOcclusion: .init(state: occlusionState), depthSameARKitFrame: depth == nil ? nil : depthSameARKitFrame,
                 depthOcclusionReadback: occlusionFlags.map { .init(buffer: $0) },
-                cleanPlateState: plateState, cleanPlateReadback: plateReadback)
+                cleanPlateState: plateState, cleanPlateReadback: plateReadback, chromaKey: chromaKey)
             capture(command, highPrecisionOutput ?? target, hasVideo ? matteTexture : nil, matteFence, auxiliary)
         }
         localShadows.lastCommand = command
@@ -1256,7 +1284,27 @@ final class MetalFramePipeline {
         return command
     }
 
-    private func normalizedCleanPlate(_ plate: CleanPlate, params: VideoParameters, on command: MTLCommandBuffer,
+    private func videoParameters(camera: CameraRig, frame: VideoFrame?, imported: ImportedVideo?,
+                                 encoding: SDRInputEncoding?, hasVideo: Bool) -> VideoParameters {
+        let c = camera.calibration
+        var videoParams = VideoParameters(distortion: SIMD4(c?.k1 ?? camera.lens.radialDistortionK1,c?.k2 ?? 0,c?.k3 ?? 0,c?.p1 ?? 0),
+            intrinsics: SIMD4((c?.cx ?? 0.5)/(c?.imageWidth ?? 1),(c?.cy ?? 0.5)/(c?.imageHeight ?? 1),
+                              (c?.fx ?? 1)/(c?.imageWidth ?? 1),(c?.fy ?? 1)/(c?.imageHeight ?? 1)),
+            options: SIMD4(c?.p2 ?? 0,Float(encoding?.shaderCode ?? 3),hasVideo ? 1 : 0,imported?.isYUV == true ? 1 : 0),
+            range: SIMD4(0,1,0.5,1), matrix: SIMD4(0.2126,0.0722,1,0))
+        if let imported, imported.isYUV {
+            let maximum: Float = imported.isTenBit ? 1023 : 255
+            let multiplier: Float = imported.isTenBit ? 4 : 1
+            videoParams.range = imported.isFullRange ? SIMD4(0,1,128*multiplier/maximum,1) :
+                SIMD4(16*multiplier/maximum,maximum/(219*multiplier),128*multiplier/maximum,maximum/(224*multiplier))
+            videoParams.matrix.z = imported.isTenBit ? 65535/(64*1023) : 1
+            if frame?.colorMetadata.yCbCrMatrix == "ITU_R_601_4" { videoParams.matrix.x = 0.299; videoParams.matrix.y = 0.114 }
+            if frame?.colorMetadata.yCbCrMatrix == "ITU_R_2020" { videoParams.matrix.x = 0.2627; videoParams.matrix.y = 0.0593 }
+        }
+        return videoParams
+    }
+
+    private func normalizedCleanPlate(_ plate: CleanPlate, on command: MTLCommandBuffer,
                                       width: Int, height: Int) -> MTLTexture? {
         if let cached = normalizedPlate, cached.id == plate.id, cached.texture.width == width,
            cached.texture.height == height, cached.command.status != .notEnqueued, cached.command.status != .error { return cached.texture }
@@ -1270,7 +1318,11 @@ final class MetalFramePipeline {
         encoder.setTexture(imported.textures.first, index: 0)
         encoder.setTexture(imported.textures.last, index: 1)
         encoder.setTexture(output, index: 2)
-        var parameters = params
+        var camera = CameraRig.preview
+        camera.calibration = plate.binding.calibration
+        camera.lens.radialDistortionK1 = plate.binding.radialDistortion
+        var parameters = videoParameters(camera: camera, frame: frame, imported: imported,
+            encoding: plate.binding.encoding, hasVideo: true)
         encoder.setBytes(&parameters, length: MemoryLayout<VideoParameters>.stride, index: 0)
         dispatch(encoder, pipeline: normalize, width: width, height: height)
         encoder.endEncoding()

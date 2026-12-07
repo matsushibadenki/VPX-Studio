@@ -380,7 +380,7 @@ private final class MatteHarness {
         let command = try pipeline.encode(frame: frame,target: target,settings: frameSettings,metrics: metrics,
                                           now: time+0.02,frameSourceID: source,capture: capture)
         command.commit(); command.waitUntilCompleted()
-        auxiliary?.finishDepthOcclusion()
+        auxiliary?.finishGPUReadbacks()
         recordedOcclusion = auxiliary?.depthOcclusion
         XCTAssertEqual(command.status,.completed)
         XCTAssertEqual(metrics.read().protection,.normal)

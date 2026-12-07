@@ -97,9 +97,16 @@ final class CameraTakeRecorderTests: XCTestCase {
         let lutBytes = Data(("LUT_3D_SIZE 2\n" + String(repeating: "0.1 0.2 0.3\n", count: 8)).utf8)
         let sourceLUT = try CompositeLUT.parse(lutBytes, name: "Test.cube")
         let studio = StudioModel()
+        let sourceID = UUID()
+        let plateFrame = VideoFrame(identifier: 0, captureTime: .zero, hostReceiveTime: .zero,
+            colorMetadata: .init(colorPrimaries: nil, transferFunction: nil, yCbCrMatrix: nil),
+            pixelBuffer: try recordingBuffer(kCVPixelFormatType_32BGRA), quality: .nominal)
+        let plate = try CleanPlate(binding: .init(sourceID: sourceID, settings: studio.renderSettings,
+            frame: plateFrame, encoding: .linear), frame: plateFrame)
         let recorder = try CameraTakeRecorder(request: studio.takeSnapshotRequest(),
-            parent: parent, sourceID: UUID(), composite: true, preserve10Bit: preserve10Bit,
-            sceneSnapshot: TakeSceneSnapshot(scene: studio.renderSettings.scene), compositeLUT: sourceLUT)
+            parent: parent, sourceID: sourceID, composite: true, preserve10Bit: preserve10Bit,
+            sceneSnapshot: TakeSceneSnapshot(scene: studio.renderSettings.scene), compositeLUT: sourceLUT,
+            cleanPlate: preserve10Bit ? nil : plate)
         let capture = CompositeCapture(device: device)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: preserve10Bit ? .rgba16Float : .bgra8Unorm_srgb,
             width: 64, height: 64, mipmapped: false)
@@ -126,16 +133,17 @@ final class CameraTakeRecorderTests: XCTestCase {
         let packet = try CaptureDepthPacket(header: .init(sequence: 7, captureTimeNanoseconds: 10,
             width: 1, height: 1, depthEncoding: "depth-float32-le", confidenceEncoding: "confidence-uint8"),
             depth: depthBytes, confidence: Data([2]))
-        let sourceID = UUID()
         let depth = DepthPreviewInput(sourceID: sourceID, packet: packet, capturedHostSeconds: 10)
         let pose = TakeAuxiliaryFrame.Pose(.init(transform: matrix_identity_float4x4, mode: .measured, horizonMilliseconds: 0))
         let lut = CompositeLUT.Usage(reference: sourceLUT.reference, applied: true)
         let originalFormat = preserve10Bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let original = try recordingBuffer(originalFormat)
         let originalColor = VideoColorMetadata(colorPrimaries: "ITU_R_709_2", transferFunction: "ITU_R_709_2", yCbCrMatrix: nil)
+        let chromaKey = ChromaKeySettings(enabled: true, greenThreshold: 0.1, greenSoftness: 0.25, despillStrength: 0.4)
         let auxiliary = TakeAuxiliaryFrame(sourceID: sourceID, inputSequence: 11, inputHostSeconds: 9.95,
             originalVideo: .init(buffer: original, color: originalColor), depth: depth, pose: pose,
-            colorConversion: .init(requested: .automatic, applied: .rec709), lut: lut, depthOcclusion: .init(state: .missingDepth), depthSameARKitFrame: false)
+            colorConversion: .init(requested: .automatic, applied: .rec709), lut: lut, depthOcclusion: .init(state: .missingDepth),
+            depthSameARKitFrame: false, chromaKey: chromaKey)
         capture.encode(texture, on: command, to: recorder, at: hostTime, auxiliary: auxiliary, matte: mask)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             command.addCompletedHandler { _ in continuation.resume() }
@@ -206,6 +214,7 @@ final class CameraTakeRecorderTests: XCTestCase {
         XCTAssertEqual(frameRows.first?.colorConversion?.requested, .automatic)
         XCTAssertEqual(frameRows.first?.colorConversion?.applied, .rec709)
         XCTAssertEqual(frameRows.first?.lut, lut)
+        XCTAssertEqual(frameRows.first?.chromaKey, chromaKey)
         XCTAssertEqual(frameRows.first?.depthOcclusion?.state, .missingDepth)
         XCTAssertEqual(frameRows.first?.depthSameARKitFrame, false)
         XCTAssertEqual(try XCTUnwrap(frameRows.first?.depthOffsetMilliseconds), 50, accuracy: 0.001)
@@ -221,6 +230,18 @@ final class CameraTakeRecorderTests: XCTestCase {
         let recomposed = try await service.recomposePreview(directory: directory, manifest: review.manifest, startingAt: 0)
         XCTAssertEqual(recomposed.frames.map(\.seconds), [0])
         XCTAssertEqual(recomposed.frames.first?.image.width, 64)
+        let comparison = try await service.compareFrame(directory: directory, manifest: review.manifest, frameIndex: 0)
+        XCTAssertEqual(comparison.input?.width, 64)
+        XCTAssertEqual(comparison.matte?.width, 64)
+        XCTAssertEqual(comparison.composite.width, 64)
+        XCTAssertEqual(comparison.cleanPlate?.width, preserve10Bit ? nil : 64)
+        if !preserve10Bit {
+            try Data([0]).write(to: directory.appendingPathComponent(CleanPlate.path))
+            do {
+                _ = try await service.compareFrame(directory: directory, manifest: review.manifest, frameIndex: 0)
+                XCTFail("A clean plate modified after inspection must not be displayed")
+            } catch TakeManifest.PlaybackError.modified {}
+        }
         try Data("altered LUT".utf8).write(to: directory.appendingPathComponent(lutPath))
         do {
             _ = try await service.restoreLUT(directory: directory, manifest: review.manifest, relativePath: lutPath)

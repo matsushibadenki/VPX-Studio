@@ -36,6 +36,7 @@ enum LocalizationKey: String {
     case takeExportSyncedMovie, takeExportSyncedMovieFailed
     case captureCleanPlate, captureCleanPlateHelp, clearCleanPlate, restoreCleanPlate, cleanPlateAsset
     case cleanPlateComparison, cleanPlateComparisonHelp
+    case keyComparison, keyComparisonFailed, takeRecordedComposite
     case cleanPlateMatched, cleanPlateBackgroundMismatch, cleanPlateConfigurationMismatch, cleanPlateUnavailable
     case takePlayFullRecomposition, takeFullRecompositionHelp
     case takeExportRecomposition, takeExportRecompositionHelp, takeCancelRecompositionExport
@@ -85,6 +86,7 @@ enum LocalizationKey: String {
     case mode, stop, sources, iphoneCaptureNode, professionalVideoInput, externalTracking
     case connectLocalCamera, chromaKey, monitor, renderer, tracking, frameRate, latency, gpuFrameTime, droppedFrames, focalLength, inputColor, radialDistortion, videoProfile, stageSpace, clockOffset, networkRTT, networkJitter, clockDrift
     case ready, recording, metalFrameGraph, greenThreshold, edgeSoftness
+    case despillStrength, despillStrengthHelp
     case takeBandwidthHistory, takeBandwidthOmitted, takeBandwidthStreaming
     case adaptiveVideo, adaptiveBandwidthBudget, adaptiveVideoRate, adaptiveDecodeWork, adaptiveVideoQuality
     case adaptiveProductionBlocked, adaptiveVideoStandard, adaptiveVideoReduced, adaptiveVideoMinimum, adaptiveVideoUnavailable

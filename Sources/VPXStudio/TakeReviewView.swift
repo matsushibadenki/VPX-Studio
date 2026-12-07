@@ -34,6 +34,7 @@ struct TakeReviewView: View {
     @State private var showingFullRecomposition = false
     @State private var recompositionExportURL: URL?
     @State private var recompositionExportError: String?
+    @State private var frameComparison: TakeFrameComparisonView.Selection?
     @State private var recomposedImage: CGImage?
     @State private var recompositionError = false
     @State private var depthPreview: TakeReviewService.DepthPreview?
@@ -363,6 +364,15 @@ struct TakeReviewView: View {
                                 Label(localization.text(.takePreviewAuxiliary), systemImage: "rectangle.split.2x1")
                             }
                             .disabled(row.matte == nil && row.depth == nil)
+                            Button {
+                                guard let directory = review.directory else { return }
+                                playback.player?.pause()
+                                frameComparison = .init(directory: directory, manifest: snapshot.manifest, row: row)
+                            } label: {
+                                Image(systemName: "square.grid.2x2")
+                            }
+                            .help(localization.text(.keyComparison))
+                            .accessibilityLabel(localization.text(.keyComparison))
                             Button { playRecomposition(row) } label: {
                                 Label(localization.text(.takePreviewRecomposition), systemImage: "play.rectangle")
                             }
@@ -393,6 +403,9 @@ struct TakeReviewView: View {
         }
         .padding(16)
         .frame(width: 820, height: playback.player == nil ? 520 : 720)
+        .sheet(item: $frameComparison) { selection in
+            TakeFrameComparisonView(selection: selection, localization: localization)
+        }
         .sheet(isPresented: $showingFullRecomposition) {
             if let directory = review.directory, let snapshot = review.snapshot {
                 TakeRecompositionPlayer(directory: directory, manifest: snapshot.manifest, localization: localization)

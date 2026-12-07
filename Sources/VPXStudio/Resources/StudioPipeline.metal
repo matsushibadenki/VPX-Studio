@@ -118,12 +118,23 @@ int2 previousMattePosition(int2 pixel, texture2d<float,access::read> video,
     return previousAlpha > 0.0 && previousAlpha < 1.0 ? match : pixel;
 }
 
-// Reference pixels near the perimeter must agree before the plate can guide the matte.
+struct CleanPlateGuidance {
+    uint matched;
+    float greenScale;
+};
+
+float greenDominance(float3 color) {
+    return color.g - max(color.r, color.b);
+}
+
+// Use agreeing reference pixels on several sides to estimate small, uniform lighting changes.
 kernel void verifyCleanPlate(texture2d<float, access::read> video [[texture(0)]],
-    texture2d<float, access::read> plate [[texture(1)]], device uint& matched [[buffer(0)]]) {
+    texture2d<float, access::read> plate [[texture(1)]], device CleanPlateGuidance& guidance [[buffer(0)]]) {
     uint2 size = uint2(video.get_width(), video.get_height());
-    uint checked = 0, agreeing = 0;
+    uint checked = 0, agreeing = 0, supportedSides = 0;
+    float ratioSum = 0.0, ratioSquareSum = 0.0;
     for (uint side = 0; side < 4; ++side) {
+        uint sideMatches = 0;
         for (uint i = 0; i < 8; ++i) {
             float along = (float(i) + 0.5) / 8.0;
             float across = side % 2 == 0 ? 0.08 : 0.92;
@@ -131,14 +142,28 @@ kernel void verifyCleanPlate(texture2d<float, access::read> video [[texture(0)]]
             uint2 point = min(uint2(uv * float2(size)), size - 1);
             float4 reference = plate.read(point);
             float4 current = video.read(point);
-            if (reference.a == 0 || current.a == 0 ||
-                reference.g - max(reference.r, reference.b) < 0.16 ||
-                current.g - max(current.r, current.b) < 0.12) continue;
+            float referenceGreen = greenDominance(reference.rgb);
+            float currentGreen = greenDominance(current.rgb);
+            if (reference.a == 0 || current.a == 0 || referenceGreen < 0.16 || currentGreen < 0.12) continue;
             ++checked;
-            agreeing += rgbDistance(current.rgb, reference.rgb) <= 0.045 ? 1 : 0;
+            if (rgbDistance(current.rgb, reference.rgb) > 0.045) continue;
+            ++sideMatches;
+            float ratio = currentGreen / referenceGreen;
+            ratioSum += ratio;
+            ratioSquareSum += ratio * ratio;
         }
+        agreeing += sideMatches;
+        supportedSides += sideMatches >= 2 ? 1 : 0;
     }
-    matched = agreeing >= 8 && agreeing * 5 >= checked * 4 ? 1 : 0;
+    guidance.matched = agreeing >= 8 && agreeing * 5 >= checked * 4 ? 1 : 0;
+    guidance.greenScale = 1.0;
+    if (guidance.matched && supportedSides >= 3) {
+        float mean = ratioSum / float(agreeing);
+        float variance = max(0.0, ratioSquareSum / float(agreeing) - mean * mean);
+        // Fade out the correction when samples disagree, for example under a local shadow.
+        float confidence = 1.0 - smoothstep(0.0001, 0.000625, variance);
+        guidance.greenScale = mix(1.0, clamp(mean, 0.94, 1.06), confidence);
+    }
 }
 
 kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
@@ -152,7 +177,7 @@ kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
     texture2d<float,access::write> unguidedMatte [[texture(9)]],
     constant float4& key [[buffer(0)]], constant float4& temporal [[buffer(1)]],
     constant VideoParameters& videoParams [[buffer(2)]], constant uint& guidance [[buffer(3)]],
-    device const uint& plateMatched [[buffer(4)]],
+    device const CleanPlateGuidance& plateGuidance [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= matte.get_width() || gid.y >= matte.get_height()) return;
     float4 color=video.read(gid);
@@ -226,12 +251,12 @@ kernel void buildMatte(texture2d<float,access::read> video [[texture(0)]],
         }
     }
     if (guidance & 4) unguidedMatte.write(float4(alpha), gid);
-    if (boundary && plateMatched != 0) {
+    if (boundary && plateGuidance.matched != 0) {
         float4 reference = cleanPlate.read(gid);
-        float green = reference.g - max(reference.r, reference.b);
+        float green = greenDominance(reference.rgb);
         if (reference.a > 0.0 && green >= 0.16) {
-            float observedGreen = color.g - max(color.r, color.b);
-            float estimate = saturate(1.0 - observedGreen / green);
+            float observedGreen = greenDominance(color.rgb);
+            float estimate = saturate(1.0 - observedGreen / (green * plateGuidance.greenScale));
             float confidence = 1.0 - smoothstep(0.25, 0.45, rgbDistance(color.rgb, reference.rgb));
             alpha = mix(alpha, estimate, 0.35 * confidence);
         }
@@ -435,9 +460,23 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
     texture2d<float> cleanPlate [[texture(10)]],
     constant VideoParameters& videoParams [[buffer(4)]], constant float2& projectionDepth [[buffer(5)]], device atomic_uint* occlusionFlags [[buffer(6)]]) {
     constexpr sampler s(filter::linear,address::clamp_to_edge);
-    if (options.x == 4 || options.x == 5) {
+    float2 sampleUV = in.uv;
+    float mode = options.x;
+    if (mode == 11) {
+        // Each quadrant shows the full extent of the same normalized frame.
+        bool right = sampleUV.x >= 0.5;
+        bool bottom = sampleUV.y >= 0.5;
+        sampleUV = fract(sampleUV * 2.0);
+        if (right && !bottom) {
+            if (options.w < 0.5) return float4(0.015, 0.015, 0.015, 1);
+            float4 reference = cleanPlate.sample(s, sampleUV);
+            return float4(clamp(reference.rgb, 0.0, 1.0) * reference.a, 1);
+        }
+        mode = bottom ? (right ? 0 : 3) : 2;
+    }
+    if (mode == 4 || mode == 5) {
         if (options.w < 0.5) return float4(0.015,0.015,0.015,1);
-        float2 uv=in.uv;
+        float2 uv=sampleUV;
         float rawAspect=float(depth.get_width())/float(depth.get_height());
         float targetAspect=depthParameters.y;
         if (rawAspect > targetAspect) uv.y=(uv.y-0.5)*(rawAspect/targetAspect)+0.5;
@@ -445,7 +484,7 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
         if (any(uv < 0.0) || any(uv > 1.0)) return float4(0,0,0,1);
         uint2 point=min(uint2(uv*float2(depth.get_width(),depth.get_height())),uint2(depth.get_width()-1,depth.get_height()-1));
         uint c=confidence.read(point).r;
-        if (options.x == 5) return float4(c == 2 ? float3(0,1,0) : c == 1 ? float3(1,0.65,0) : float3(1,0,0),1);
+        if (mode == 5) return float4(c == 2 ? float3(0,1,0) : c == 1 ? float3(1,0.65,0) : float3(1,0,0),1);
         float meters=depth.read(point).r;
         if (!isfinite(meters) || meters <= 0 || c == 0) return float4(0,0,0,1);
         float t=clamp(meters/depthParameters.x,0.0,1.0);
@@ -453,35 +492,37 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
         return float4(color*(c == 2 ? 1.0 : 0.5),1);
     }
     if (options.y > 0.5) return float4(0.025,0.008,0.012,1);
-    float3 background=scene.sample(s,in.uv).rgb;
-    float3 foreground=video.sample(s,in.uv).rgb;
-    float alpha=matte.sample(s,in.uv).r;
-    if (options.x == 1) return float4(clamp(background,0.0,1.0),1);
-    if (options.x == 2) return float4(clamp(foreground,0.0,1.0),1);
-    if (options.x == 3) return float4(float3(alpha),1);
-    if (options.x == 9) {
+    float3 background=scene.sample(s,sampleUV).rgb;
+    float3 foreground=video.sample(s,sampleUV).rgb;
+    float alpha=matte.sample(s,sampleUV).r;
+    if (mode == 1) return float4(clamp(background,0.0,1.0),1);
+    if (mode == 2) return float4(clamp(foreground,0.0,1.0),1);
+    if (mode == 3) return float4(float3(alpha),1);
+    if (mode == 9) {
         constexpr sampler nearest(filter::nearest,address::clamp_to_edge);
-        return float4(float3(trimap.sample(nearest,in.uv).r),1);
+        return float4(float3(trimap.sample(nearest,sampleUV).r),1);
     }
-    if (options.x == 10) {
-        if (in.uv.x < 0.5) return float4(clamp(foreground, 0.0, 1.0), 1);
+    if (mode == 10) {
+        if (sampleUV.x < 0.5) return float4(clamp(foreground, 0.0, 1.0), 1);
         if (options.w < 0.5) return float4(0.015, 0.015, 0.015, 1);
-        float4 reference = cleanPlate.sample(s, in.uv);
+        float4 reference = cleanPlate.sample(s, sampleUV);
         return float4(clamp(reference.rgb, 0.0, 1.0) * reference.a, 1);
     }
-    if (options.x == 6 || options.x == 7) {
-        float valid = video.sample(s,in.uv).a;
+    if (mode == 6 || mode == 7) {
+        float valid = video.sample(s,sampleUV).a;
         return float4(clamp(foreground,0.0,1.0)*valid,1);
     }
-    foreground.g=mix(foreground.g,min(foreground.g,max(foreground.r,foreground.b)),(1-alpha)*options.z);
+    // The matte shapes where despill acts. Despill changes foreground RGB only.
+    float spillWeight = (1.0 - alpha) * options.z;
+    foreground.g = mix(foreground.g, min(foreground.g, max(foreground.r, foreground.b)), spillWeight);
     if (depthParameters.w > 0.5 && alpha > 0.0) {
         constexpr sampler nearest(filter::nearest,address::clamp_to_edge);
-        float z = sceneDepth.sample(nearest,in.uv);
+        float z = sceneDepth.sample(nearest,sampleUV);
         if (z >= 0.0 && z < 1.0) {
             // Invert the projection depth to positive axial distance in meters.
             float cgMeters = projectionDepth.y / (z + projectionDepth.x);
             uint2 imageSize = uint2(video.get_width(), video.get_height());
-            uint2 pixel = min(uint2(in.uv*float2(imageSize)), imageSize-1);
+            uint2 pixel = min(uint2(sampleUV*float2(imageSize)), imageSize-1);
             bool lowConfidence = false;
             float liveMeters = reliableDepth(pixel, imageSize, videoParams, liveDepth, liveConfidence, lowConfidence);
             // Preserve the keyed composite where the depth order is uncertain.
