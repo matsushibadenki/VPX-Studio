@@ -7,6 +7,8 @@ struct StudioView: View {
     @Bindable var localization: LocalizationStore
     @Bindable var settings: AppSettings
     @State private var showsCaptureNodePairing = false
+    @State private var showsLiveStreamSetup = false
+    @State private var showsGraphics = false
     @State private var diagnosticsExportError: String?
     @State private var showsDiagnostics = false
     @State private var showsNodeMonitor = false
@@ -23,8 +25,14 @@ struct StudioView: View {
                 Divider()
                 viewport
                 Divider()
-                ScrollView { inspector }
-                    .frame(width: 270)
+                ScrollView {
+                    if showsGraphics {
+                        StudioGraphicsControls(studio: studio, localization: localization) { showsGraphics = false }
+                    } else {
+                        inspector
+                    }
+                }
+                .frame(width: showsGraphics ? 336 : 270)
             }
             Divider()
             statusBar
@@ -38,6 +46,9 @@ struct StudioView: View {
         } message: { Text(studio.recordingErrorKey.map { localization.text($0) } ?? studio.recordingError ?? "") }
         .onAppear { studio.startPreview() }
         .onDisappear { studio.stopPreview() }
+        .sheet(isPresented: $showsLiveStreamSetup) {
+            LiveStreamSetupView(studio: studio, localization: localization)
+        }
         .sheet(isPresented: $showsDiagnostics) {
             DiagnosticsHistoryView(studio: studio, localization: localization)
         }
@@ -77,6 +88,7 @@ struct StudioView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(studio.recordingGraphicsLocked || studio.isPreparingRecording)
             .help(localization.text(studio.productionBlockerKey ?? .calibrationReady))
             Spacer(minLength: 16)
             Button { initialTakeDirectory = nil; showsTakeReview = true } label: { Image(systemName: "checkmark.shield") }
@@ -114,6 +126,7 @@ struct StudioView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            liveStreamButton
             if studio.isRecording || studio.isPreparingRecording {
                 Button(localization.text(.stop)) { studio.finishCameraRecording() }
                     .tint(.red)
@@ -136,6 +149,22 @@ struct StudioView: View {
         .padding(.bottom, 12)
     }
 
+    private var liveStreamButton: some View {
+        Group {
+            if studio.isStreamingOrStarting {
+                Button { studio.stopLiveStream() } label: {
+                    Image(systemName: "stop.circle.fill").foregroundStyle(.red)
+                }
+                .help(localization.text(.stopLiveStream))
+                .accessibilityLabel(localization.text(.stopLiveStream))
+            } else {
+                Button { showsLiveStreamSetup = true } label: { Image(systemName: "antenna.radiowaves.left.and.right") }
+                    .help(localization.text(.liveStream))
+                    .accessibilityLabel(localization.text(.liveStream))
+            }
+        }
+    }
+
     private func chooseRecordingDirectory(composite: Bool, preserve10Bit: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -154,6 +183,10 @@ struct StudioView: View {
             Button(localization.text(.loadScene), systemImage: "cube.transparent") { chooseAsset(isScene: true) }
                 .disabled(isProduction)
             Text(studio.scene.name).font(.caption).lineLimit(1).help(studio.scene.name)
+            Button(localization.text(.studioGraphics), systemImage: "square.3.layers.3d") {
+                showsGraphics.toggle()
+            }
+            .accessibilityAddTraits(showsGraphics ? .isSelected : [])
             Button(localization.text(.runBenchmark), systemImage: "speedometer") {
                 studio.startBenchmark()
             }
@@ -242,6 +275,7 @@ struct StudioView: View {
                 radialDistortionK1: studio.radialDistortionK1,
                 renderSettings: studio.renderSettings
             )
+                .aspectRatio(studio.mode == .live ? 16.0 / 9.0 : nil, contentMode: .fit)
                 .clipShape(.rect(cornerRadius: 10))
                 .padding(12)
             if studio.debugView == .keyComparison && studio.mode == .rehearse && !isProduction {
@@ -250,6 +284,9 @@ struct StudioView: View {
                     .allowsHitTesting(false)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
+                    if showsGraphics && (studio.mode == .live || studio.mode == .record) {
+                        Text(localization.text(.graphicsProgram)).fontWeight(.semibold)
+                    }
                     Text(String(format: "%.1f fps · GPU %.2f ms",studio.frameRate,studio.gpuFrameMilliseconds))
                     if studio.debugView == .pose && !isProduction {
                         posePreviewOverlay
@@ -576,6 +613,16 @@ struct StudioView: View {
 
     private var statusBar: some View {
         HStack {
+            if let streamError = studio.streamError {
+                Label(localization.text(streamError.localizationKey), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).lineLimit(1)
+                    .help(localization.text(streamError.localizationKey))
+            } else if let status = studio.streamStatus {
+                Label(localization.text(status.state == .publishing ? .liveStreamPublishing : .liveStreamConnecting),
+                    systemImage: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(status.state == .publishing ? .red : .secondary)
+                    .help("\(localization.text(.liveStreamDropped)) · H.264: \(status.videoDrops) · AAC: \(status.audioDrops)")
+            }
             if studio.recordingStorageLow {
                 Label(localization.text(.recordingLowStorage), systemImage: "externaldrive.badge.exclamationmark")
                     .foregroundStyle(.orange)

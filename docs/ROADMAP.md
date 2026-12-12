@@ -475,9 +475,17 @@ Reality Keyerは被写体のいない背景画像との比較でマットを生�
 
 対応機材構成で、入力形式、同期状態、レンズ・Pose品質、経路別遅延、出力状態を監視しながら連続運用できる。
 
+### RTMP／RTMPSライブ配信
+
+- 🟢 [Done] LIVEのMetal合成を固定解像度の出力面で描画し、既定のMacマイクと同じ時刻基準でH.264／AACにエンコードする。VPX Studioが生成した分割MP4をFFmpegでFLVへ詰め替え、RTMP／RTMPSで送出する。初期形式はSDR 720p・30fps、映像4 Mbps（平均設定）、AACモノラル48 kHz。OBS Studioへのビルド・実行時依存はない。 [AVAssetWriterの分割MP4出力](https://developer.apple.com/videos/play/wwdc2020/10011/)・[FFmpegのRTMP仕様](https://ffmpeg.org/ffmpeg-protocols.html#rtmp)
+- 🟢 [Done] 日本語・英語・简体中文の画面から配信先とキーを入力し、開始、送出中、停止、失敗を確認できる。映像・音声入力がエンコーダーに追いつかない場合のドロップ数を表示し、送信が詰まった場合は配信を停止する。ストリームキーをアプリの環境設定やプロセス引数に保存しない。
+- ⭕️ [Pending] 署名済みアプリと実際のRTMPS配信先でマイク権限、証明書検証、長時間のA/V同期と配信遅延、回線断からの手動再開、Take同時収録時のGPU負荷と音声入力を確認する。
+
 ### 放送グラフィックスとReality Hub連携
 
-- 🟠 [Next] ローカルのテロップから、型付きテンプレート、キュー順、出力チャンネルを定義する。REHEARSEのPreviewとLIVEのProgramを独立させ、Previewで確認したrevisionだけを明示操作で送出できるようにする。操作と結果をログに保存し、無効なキューやチャンネル競合は送出前に表示する。 [Lino Playout](https://docs.zerodensity.io/reality-5.8/user-guide/lino/)
+- 🟢 [Done] LumaPaintのSVG処理を取り込み、透過SVG／PNGテロップ（最大4枚）とJPEG／PNG背景、CG、カメラをMetalで合成する。画像の表示・順序・位置・サイズ・不透明度をPreviewで編集し、表示を確認した状態だけを明示操作でLIVEのProgramへ送出する。合成収録では素材と配置をSHA-256付きで保存し、Take Reviewで照合して再合成する。 [合成レイヤー設計](VPX-Studio設計書.md#94-合成レイヤーとpreviewprogram)
+- 🟠 [Next] 画像レイヤーのプリセット保存、型付きテロップテンプレート、キュー順、出力チャンネルを追加する。切替結果を記録し、無効なキューやチャンネル競合を送出前に表示する。合成収録中の切替はフレーム索引と同期した履歴が整ってから有効化する。 [Lino Playout](https://docs.zerodensity.io/reality-5.8/user-guide/lino/)
+- ⭕️ [Pending] 本番運用を想定した実機試験でProgram切替の体感遅延、iPhone／プロカメラ入力・透過テロップ4枚での長時間GPU負荷、4K収録とライブ配信の併用、および署名済み配布アプリのSVGヘルパー動作を確認する。
 - 🔴 [Later] テンプレートへ画像・数値データ、開始／継続／終了の遷移を追加し、AR、フル画面、オーバーレイを論理チャンネルで分離する。SDIのFill（カラー）／Key（α）と埋め込み音声をフレーム単位で同期し、外部スイッチャーでの合成を確認する。 [Linoのチャンネル構成例](https://docs.zerodensity.io/reality-5.8/user-guide/lino/operating-lino/project-overview)・[Reality 5.8のSDI機材](https://docs.zerodensity.io/reality-5.8/installations/system-requirements/reality-engine-hardware)
 - 🔴 [Later] Reality Hubの公開REST APIに接続するオプションアダプタを用意する。初期段階はエンジン・プロジェクト・チャンネル・ランダウンの読み取りを対象とする。認証キーはKeychainに保存し、送出操作はバージョンと権限の照合、Previewでの検証、明示的なProgram許可が揃ってから追加する。応答が途切れた操作は状態を読み直す。 [Reality Hub REST API](https://docs.zerodensity.io/reality-5.8/rhubapi)
 - ⭕️ [Pending] Reality Hub 2.2を基準に対象ビルド・ライセンス・API権限を記録し、実機でPreviewとProgramの分離、切断時の操作状態、SDI Fill／Keyと音声の整列を確認する。評価環境の利用条件は構成ごとに確認する。 [Open Studio License Program](https://www.zerodensity.io/open-studio-program/)
@@ -624,6 +632,6 @@ Reality Keyerは被写体のいない背景画像との比較でマットを生�
 5. 🟠 [Next] Phase 4の解像度・センサーレート交渉と、実デコーダ空き資源による受け入れを追加する。実測負荷による暫定受入、初期画質、接続後の自動調整は実装済み。
 6. 🟢 [Done] 固定カメラのクリーンプレート、緑かぶり除去の独立調整、Take保存・復元を実装した（Phase 3・5）。REHEARSEとTake Reviewの4分割比較および参照α付き合成素材での計測も追加した。実収録での確認はPhase 3のPendingへ記載する。
 7. 🟠 [Next] FreeD受信とステージ座標・映像時刻の整列を追加し、ズーム／フォーカス別のレンズ校正につなぐ。ソフトウェアで再現可能な入力から進め、機器ごとの同期・精度は実機で認定する（Phase 3・6）。
-8. 🟠 [Next] ローカルテロップのPreview／Programとキュー運用を実装する。外部REST連携、放送出力、LED Wallは個別のマイルストーンとする（Phase 6・7）。
+8. 🟠 [Next] Preview／Programの画像レイヤー管理にプリセット、テンプレート、キュー運用を追加する。外部REST連携、放送出力、LED Wallは個別のマイルストーンとする（Phase 6・7）。
 
 各ステップでは、機能実装と同じ変更でテスト、診断表示、失敗時の劣化方針、3言語文言を更新する。性能や同期品質を測定できない機能は、次の本番向けフェーズの完了条件に含めない。

@@ -3,6 +3,10 @@ import VPXCaptureProtocol
 import Observation
 
 enum LocalizationKey: String {
+    case studioGraphics, graphicTitle, graphicBackground, removeGraphic, graphicHorizontal, graphicVertical, graphicSize
+    case graphicSVGHelperUnavailable
+    case graphicsPreview, graphicsProgram, graphicsDraft, graphicsProgramCurrent, graphicsTake, graphicsTakeLocked, graphicsTakeHelp
+    case graphicOpacity, showGraphic, hideGraphic, raiseGraphic, lowerGraphic, replaceGraphic, graphicsMemoryLimit, graphicLoadFailed
     case calibrationLensMetadataUnavailable, calibrationCapturedLensMismatch
     case takeIndexedFrame, takeFrameIndexError
     case restoreTakeScene, restoreTakeCalibration, takeAssetRestoreFailed
@@ -85,6 +89,11 @@ enum LocalizationKey: String {
     case build, calibrate, rehearse, live, record, review
     case mode, stop, sources, iphoneCaptureNode, professionalVideoInput, externalTracking
     case connectLocalCamera, chromaKey, monitor, renderer, tracking, frameRate, latency, gpuFrameTime, droppedFrames, focalLength, inputColor, radialDistortion, videoProfile, stageSpace, clockOffset, networkRTT, networkJitter, clockDrift
+    case liveStream, startLiveStream, stopLiveStream, liveStreamServer, liveStreamKey
+    case liveStreamPublishing, liveStreamConnecting, liveStreamDropped, liveStreamRequiresLive
+    case liveStreamPlainRTMP, liveStreamInvalidDestination, liveStreamTransportUnavailable
+    case liveStreamTransportFailed, liveStreamStalled, liveStreamEncoderFailed
+    case liveStreamMicrophoneUnavailable, liveStreamMicrophoneDenied
     case ready, recording, metalFrameGraph, greenThreshold, edgeSoftness
     case despillStrength, despillStrengthHelp
     case takeBandwidthHistory, takeBandwidthOmitted, takeBandwidthStreaming

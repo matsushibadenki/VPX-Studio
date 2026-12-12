@@ -457,8 +457,10 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
     constant float4& depthParameters [[buffer(1)]], constant float4& lutMin [[buffer(2)]],
     constant float4& lutMax [[buffer(3)]], depth2d<float> sceneDepth [[texture(7)]],
     texture2d<float,access::read> liveDepth [[texture(8)]], texture2d<uint,access::read> liveConfidence [[texture(9)]],
-    texture2d<float> cleanPlate [[texture(10)]],
-    constant VideoParameters& videoParams [[buffer(4)]], constant float2& projectionDepth [[buffer(5)]], device atomic_uint* occlusionFlags [[buffer(6)]]) {
+    texture2d<float> cleanPlate [[texture(10)]], texture2d<float> backdrop [[texture(11)]],
+    array<texture2d<float>, 4> titles [[texture(12)]], constant VideoParameters& videoParams [[buffer(4)]],
+    constant float2& projectionDepth [[buffer(5)]], device atomic_uint* occlusionFlags [[buffer(6)]],
+    constant float2& graphics [[buffer(7)]], constant float4* titleLayouts [[buffer(8)]]) {
     constexpr sampler s(filter::linear,address::clamp_to_edge);
     float2 sampleUV = in.uv;
     float mode = options.x;
@@ -492,7 +494,16 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
         return float4(color*(c == 2 ? 1.0 : 0.5),1);
     }
     if (options.y > 0.5) return float4(0.025,0.008,0.012,1);
-    float3 background=scene.sample(s,sampleUV).rgb;
+    float4 cg = scene.sample(s, sampleUV);
+    float3 background = cg.rgb;
+    if (graphics.y > 0.0) {
+        float aspect = float(backdrop.get_width()) / float(backdrop.get_height());
+        float ratio = aspect / depthParameters.y;
+        float2 uv = 0.5 + (sampleUV - 0.5) * min(float2(1.0), float2(1.0 / ratio, ratio));
+        float4 photo = backdrop.sample(s, uv) * graphics.y;
+        float3 backing = photo.rgb + float3(0.015, 0.02, 0.04) * (1.0 - photo.a);
+        background += backing * (1.0 - cg.a);
+    }
     float3 foreground=video.sample(s,sampleUV).rgb;
     float alpha=matte.sample(s,sampleUV).r;
     if (mode == 1) return float4(clamp(background,0.0,1.0),1);
@@ -544,6 +555,17 @@ fragment float4 studioComposite(QuadOutput in [[stage_in]], texture2d<float> sce
         float side = float(lut.get_width());
         float3 coordinate = clamp((composite-lutMin.xyz)/(lutMax.xyz-lutMin.xyz),0.0,1.0);
         composite = lut.sample(s,(coordinate*(side-1.0)+0.5)/side).rgb;
+    }
+    for (uint index = 0; index < uint(graphics.x); ++index) {
+        float4 layout = titleLayouts[index];
+        float aspect = float(titles[index].get_width()) / float(titles[index].get_height());
+        float ratio = aspect / depthParameters.y;
+        float2 extent = min(float2(1.0), float2(ratio, 1.0 / ratio)) * layout.z;
+        float2 uv = (sampleUV - layout.xy) / extent + 0.5;
+        if (all(uv >= 0.0) && all(uv <= 1.0)) {
+            float4 graphic = titles[index].sample(s, uv) * layout.w;
+            composite = graphic.rgb + composite * (1.0 - graphic.a);
+        }
     }
     return float4(clamp(composite,0.0,1.0),1);
 }

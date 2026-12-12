@@ -149,6 +149,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
     private let sceneSnapshot: TakeSceneSnapshot?
     private let compositeLUT: CompositeLUT?
     private let cleanPlate: CleanPlate?
+    private let graphics: StudioGraphicStack
     private let request: TakeSnapshotRequest
     private let parent: URL
     private let scoped: Bool
@@ -156,8 +157,10 @@ final class CameraTakeRecorder: @unchecked Sendable {
     private let destination: URL
 
     init(request: TakeSnapshotRequest, parent: URL, sourceID: UUID, composite: Bool = false, preserve10Bit: Bool = false,
-         sceneSnapshot: TakeSceneSnapshot? = nil, compositeLUT: CompositeLUT? = nil, cleanPlate: CleanPlate? = nil) throws {
+         sceneSnapshot: TakeSceneSnapshot? = nil, compositeLUT: CompositeLUT? = nil, cleanPlate: CleanPlate? = nil,
+         graphics: StudioGraphicStack = .init()) throws {
         self.cleanPlate = composite ? cleanPlate : nil
+        self.graphics = composite ? graphics : .init()
         self.compositeLUT = compositeLUT
         self.sceneSnapshot = sceneSnapshot
         self.preserve10Bit = preserve10Bit
@@ -489,6 +492,7 @@ final class CameraTakeRecorder: @unchecked Sendable {
             try cleanPlate.saved(to: staging.appendingPathComponent(CleanPlate.path))
             manifest.assets.append(.init(role: .cleanPlate, relativePath: CleanPlate.path))
         }
+        manifest.assets += try TakeGraphics.write(graphics, in: staging)
         try manifest.sealAssets(in: staging)
         try manifest.save(to: staging)
         try FileManager.default.moveItem(at: staging, to: destination)

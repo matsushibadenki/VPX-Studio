@@ -2,10 +2,117 @@ import XCTest
 import CoreVideo
 import CoreMedia
 import MetalKit
+import ImageIO
+import UniformTypeIdentifiers
 import simd
 @testable import VPXStudio
 
+func writeStudioGraphicFixture(to url: URL, type: UTType, green: Bool = false) throws {
+    let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+    let context = try XCTUnwrap(CGContext(data: nil, width: 16, height: 9,
+        bitsPerComponent: 8, bytesPerRow: 64, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    if type == .png {
+        context.setFillColor(red: green ? 0 : 1, green: green ? 1 : 0, blue: 0, alpha: 0.5)
+        context.fill(CGRect(x: 0, y: 5, width: 16, height: 4))
+    } else {
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 16, height: 9))
+    }
+    let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+    XCTAssertTrue(CGImageDestinationFinalize(destination))
+}
+
 final class PhaseOneTests: XCTestCase {
+    func testPNGTitleCompositesOverJPEGBackdropInLinearSpace() throws {
+        try verifyGraphics(titleType: .png)
+    }
+
+    func testLumaPaintSVGTitlePreservesTransparency() throws {
+        guard LumaPaintSVG.executable != nil else { throw XCTSkip("LumaPaint SVG helper is not installed") }
+        try verifyGraphics(titleType: .svg)
+    }
+
+    private func verifyGraphics(titleType: UTType) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let titleURL = directory.appendingPathComponent("title.\(titleType == .svg ? "svg" : "png")")
+        let backgroundURL = directory.appendingPathComponent("background.jpg")
+        if titleType == .svg {
+            try """
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9">
+            <rect width="16" height="4" fill="#f00" fill-opacity="0.5"/>
+            </svg>
+            """.write(to: titleURL, atomically: true, encoding: .utf8)
+        } else {
+            try writeStudioGraphicFixture(to: titleURL, type: .png)
+        }
+        try writeStudioGraphicFixture(to: backgroundURL, type: .jpeg)
+        var settings = StudioRenderSettings()
+        settings.scene.meshes = []
+        settings.chromaEnabled = true
+        settings.graphics.titles = [.init(image: try StudioGraphic.load(titleURL, into: .title))]
+        settings.graphics.background = .init(image: try StudioGraphic.load(backgroundURL, into: .background))
+        let size = SIMD2(32, 18)
+        let frame = try image(color: 0xFF00FF00)
+        let output = try render(frame, settings: settings, wholeFrame: true, size: size).0
+        func pixel(_ output: [UInt8], x: Int, y: Int) -> [UInt8] {
+            let offset = (y * size.x + x) * 4
+            return Array(output[offset..<(offset + 4)])
+        }
+        let blend = pixel(output, x: 16, y: 3)
+        XCTAssertEqual(Int(blend[0]), 188, accuracy: 4)
+        XCTAssertEqual(Int(blend[1]), 0, accuracy: 3)
+        XCTAssertEqual(Int(blend[2]), 188, accuracy: 4)
+        let background = pixel(output, x: 16, y: 15)
+        XCTAssertEqual(Int(background[0]), 255, accuracy: 4)
+        XCTAssertEqual(Int(background[2]), 0, accuracy: 3)
+
+        settings.graphics.titles[0].layout = SIMD4(0.75, 0.75, 0.5, 1)
+        let moved = try render(frame, settings: settings, wholeFrame: true, size: size).0
+        XCTAssertEqual(pixel(moved, x: 16, y: 3), background)
+        XCTAssertEqual(pixel(moved, x: 24, y: 11), blend)
+
+        let secondURL = directory.appendingPathComponent("second.png")
+        try writeStudioGraphicFixture(to: secondURL, type: .png, green: true)
+        settings.graphics.titles[0].layout = SIMD4(0.5, 0.5, 1, 1)
+        settings.graphics.titles.append(.init(image: try StudioGraphic.load(secondURL, into: .title)))
+        let twoTitles = try render(frame, settings: settings, wholeFrame: true, size: size).0
+        let frontGreen = pixel(twoTitles, x: 16, y: 3)
+        XCTAssertEqual(Int(frontGreen[2]), 137, accuracy: 4)
+        XCTAssertEqual(Int(frontGreen[1]), 188, accuracy: 4)
+        settings.graphics.titles.swapAt(0, 1)
+        let reversed = try render(frame, settings: settings, wholeFrame: true, size: size).0
+        let frontRed = pixel(reversed, x: 16, y: 3)
+        XCTAssertEqual(Int(frontRed[2]), 188, accuracy: 4)
+        XCTAssertEqual(Int(frontRed[1]), 137, accuracy: 4)
+    }
+
+    @MainActor
+    func testGraphicsTakeRequiresTheLatestPresentedPreview() async throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try writeStudioGraphicFixture(to: file, type: .png)
+        let studio = StudioModel()
+        await studio.loadGraphic(from: file, into: .title)
+        let firstRevision = studio.graphicBuses.previewRevision
+        let layer = try XCTUnwrap(studio.graphicBuses.preview.titles.first)
+        studio.takeGraphics()
+        XCTAssertTrue(studio.graphicBuses.program.titles.isEmpty)
+        studio.notePresentedGraphics(firstRevision)
+        studio.takeGraphics()
+        XCTAssertEqual(studio.graphicBuses.program.titles.first?.id, layer.id)
+        studio.editGraphic(layer.id) { $0.visible = false }
+        studio.notePresentedGraphics(firstRevision)
+        studio.takeGraphics()
+        XCTAssertEqual(studio.graphicBuses.program.titles.first?.visible, true)
+        studio.notePresentedGraphics(studio.graphicBuses.previewRevision)
+        studio.takeGraphics()
+        XCTAssertEqual(studio.graphicBuses.program.titles.first?.visible, false)
+    }
+
     func testThreeXPBRTexturesSurviveSealedSceneRestoreAndRender() async throws {
         guard ThreeXScene.bridgeExecutable != nil else { throw XCTSkip("ThreeX bridge is not installed") }
         let url = try XCTUnwrap(Bundle.module.url(forResource: "ThreeXNormals", withExtension: "glb", subdirectory: "Fixtures"))

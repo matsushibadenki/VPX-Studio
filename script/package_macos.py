@@ -1,7 +1,8 @@
-"""Build VPX Studio and bundle its ThreeX helper for macOS."""
+"""Build VPX Studio and bundle its ThreeX and LumaPaint helpers for macOS."""
 
 import argparse
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -27,6 +28,42 @@ def verify_bundled_bridge(helper, fixtures):
         raise SystemExit("Bundled ThreeX helper did not preserve the local lights and shadow caster")
 
 
+def build_svg_helper(root):
+    target = root / ".build/lumapaint-svg"
+    manifest = root / "script/lumapaint-svg/Cargo.toml"
+    environment = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", str(manifest)],
+                   cwd=root, env=environment, check=True)
+    host = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=root, text=True).strip()
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host,
+        "--manifest-path", str(manifest)
+    ], cwd=root, env=environment))
+    return target / "release/vpx-lumapaint-svg", metadata["packages"]
+
+
+def copy_svg_notices(packages, destination):
+    destination.mkdir()
+    notices = []
+    for package in packages:
+        if not package.get("source"):
+            continue
+        identifier = f'{package["name"]}-{package["version"]}'
+        root = Path(package["manifest_path"]).parent
+        files = {item for item in root.iterdir()
+                 if item.is_file() and item.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))}
+        if package.get("license_file"):
+            files.add(root / package["license_file"])
+        if not files:
+            raise SystemExit(f"SVG helper dependency has no license file: {identifier}")
+        folder = destination / identifier
+        folder.mkdir()
+        for item in sorted(files):
+            shutil.copy2(item, folder / item.name)
+        notices.append(f'{identifier}: {package.get("license") or "see license files"}')
+    (destination / "DEPENDENCIES.txt").write_text("\n".join(sorted(notices)) + "\n", encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threex", type=Path, default=Path("/Users/Shared/Program/Tauri/ThreeX"))
@@ -50,6 +87,7 @@ def main():
     if config == "release":
         bridge_command.append("--release")
     bridge = Path(subprocess.check_output(bridge_command, cwd=root, text=True).strip())
+    svg_bridge, svg_packages = build_svg_helper(root)
     resources = products / "VPXStudio_VPXStudio.bundle"
     if not resources.is_dir():
         raise SystemExit(f"SwiftPM resource bundle missing: {resources}")
@@ -62,8 +100,10 @@ def main():
         executables.mkdir(parents=True)
         shutil.copy2(products / "VPXStudio", executables / "VPXStudio")
         helper = Path(shutil.copy2(bridge, executables / "vpx-threex-import"))
+        svg_helper = Path(shutil.copy2(svg_bridge, executables / svg_bridge.name))
         bundled_resources = contents / "Resources" / resources.name
         shutil.copytree(resources, bundled_resources)
+        copy_svg_notices(svg_packages, contents / "Resources" / "LumaPaintSVGNotices")
         shader_paths = ("Contents/Resources/StudioPipeline.metal", "StudioPipeline.metal")
         if not any((bundled_resources / path).is_file() for path in shader_paths):
             raise SystemExit("Metal pipeline source is missing from the bundled resources")
@@ -76,10 +116,15 @@ def main():
             plistlib.dump(info, output)
 
         if args.sign:
-            for code in (helper, app):
+            for code in (helper, svg_helper, app):
                 subprocess.run(["codesign", "--force", "--sign", args.sign, "--options", "runtime", code], check=True)
             subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
         verify_bundled_bridge(helper, root / "Tests/VPXStudioTests/Fixtures")
+        png = subprocess.check_output([svg_helper], input=(
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9"/></svg>'
+        ))
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SystemExit("Bundled LumaPaint helper did not rasterize SVG")
         if destination.exists():
             raise FileExistsError(destination)
         app.rename(destination)

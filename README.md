@@ -26,6 +26,28 @@ swift run VPXStudio
 
 Xcodeで開発する場合は、`Package.swift`を開きます。ThreeXブリッジ込みのmacOSアプリを作成するには、[配布用ビルド手順](docs/PHASE1.md#threexのglb取り込み)を参照してください。
 
+## 合成レイヤー
+
+左の「画像素材」を開き、SVG／PNGテロップを最大4枚、JPEG／PNG背景を1枚登録します。背景はCGの背後に配置され、テロップはカメラとCGの合成結果に重なります。テロップの順序、位置、サイズ、各画像の表示・不透明度は右のパネルで調整できます。
+
+Previewに調整結果が表示されたら「Programへ送出」を押します。LIVEでの配信にはProgramが使われ、Previewを編集中も送出は続きます。合成収録中は出力のレイヤーを固定し、使った画像と配置をTakeに保存します。
+
+配布用ビルドはSVGヘルパーを同梱します。Xcodeまたは`swift run`でSVGを使う場合は、リポジトリのルートで一度ビルドしてください。PNGとJPEGは追加のビルドなしで使えます。
+
+```sh
+CARGO_TARGET_DIR="$PWD/.build/lumapaint-svg" cargo build --locked --release --manifest-path script/lumapaint-svg/Cargo.toml
+```
+
+## ライブ配信
+
+MacにFFmpegをインストールしてください。Homebrewでは `brew install ffmpeg` で準備できます。
+
+1. 映像入力を接続して選択し、`LIVE` に切り替えます。
+2. ツールバーのアンテナアイコンを開き、配信サービスのサーバーURL（例 `rtmps://host/application`）とストリームキーを別々に入力します。
+3. 配信を開始し、初回はマイクへのアクセスを許可します。停止するときはツールバーの停止アイコンを押します。
+
+Metalの合成結果をSDR 720p・30fpsのH.264と、Macの既定マイクから取得したAACモノラルで送ります。配信先が対応する場合はRTMPSを使ってください。`obs-studio` ディレクトリやOBS Studioのインストールは不要です。
+
 ## 表示言語の追加
 
 `Sources/VPXStudio/Resources/LocalizationCatalog.json` の `languages` 配列に、

@@ -892,6 +892,9 @@ struct TakeReviewView: View {
         case .color: .inputColor
         case .lut: .takeLUTAsset
         case .cleanPlate: .cleanPlateAsset
+        case .graphicTitle: .graphicTitle
+        case .graphicBackground: .graphicBackground
+        case .graphicLayout: .studioGraphics
         case .diagnostics: .diagnosticsHistory
         }
     }

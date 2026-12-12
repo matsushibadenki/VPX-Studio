@@ -1,11 +1,138 @@
 import XCTest
 import AVFoundation
+import Darwin
 import Metal
 import VPXCaptureProtocol
 import simd
 @testable import VPXStudio
 
 final class CameraTakeRecorderTests: XCTestCase {
+    @MainActor
+    func testLiveProgramPublishesH264AndAACOverRTMP() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        guard let executable = RTMPPublisher.executable else { throw XCTSkip("FFmpeg unavailable") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let captured = directory.appendingPathComponent("received.mp4")
+        let diagnostic = directory.appendingPathComponent("receiver.log")
+        FileManager.default.createFile(atPath: diagnostic.path, contents: nil)
+        let diagnostics = try FileHandle(forWritingTo: diagnostic)
+        defer { try? diagnostics.close() }
+
+        let url = "rtmp://127.0.0.1:\(try availableLoopbackPort())/live"
+        let receiver = Process()
+        receiver.executableURL = executable
+        receiver.arguments = ["-nostdin", "-loglevel", "error", "-listen", "1", "-i", "\(url)/test-key",
+            "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-t", "2", captured.path]
+        receiver.standardError = diagnostics
+        try receiver.run()
+        defer { if receiver.isRunning { receiver.terminate() } }
+        try await Task.sleep(for: .milliseconds(250))
+
+        let frames = LatestVideoFrameStore()
+        let sourceID = UUID()
+        frames.selectSource(sourceID)
+        let pixelBuffer = try recordingBuffer(kCVPixelFormatType_32BGRA)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let pixels = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            memset(pixels, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * CVPixelBufferGetHeight(pixelBuffer))
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        let clock = CMClockGetHostTimeClock()
+        func feedFrame(_ sequence: UInt64) {
+            let time = CMClockGetTime(clock)
+            frames.put(VideoFrame(identifier: sequence, captureTime: time, hostReceiveTime: time,
+                colorMetadata: .init(colorPrimaries: nil, transferFunction: nil, yCbCrMatrix: nil),
+                pixelBuffer: pixelBuffer, quality: .nominal), sourceID: sourceID)
+        }
+        feedFrame(0)
+        var settings = StudioRenderSettings()
+        settings.scene.meshes = []
+        settings.inputEncoding = .sRGB
+        let titleURL = directory.appendingPathComponent("title.png")
+        try writeStudioGraphicFixture(to: titleURL, type: .png)
+        let title = try StudioGraphic.load(titleURL, into: .title)
+        let destination = try XCTUnwrap(LiveStreamDestination(server: url, streamKey: "test-key"))
+        let stream = try LiveStreamSession(destination: destination, executable: executable,
+            frames: frames, settings: settings)
+        defer { stream.stop() }
+        let pcm = try makePCM()
+        stream.start()
+        try await Task.sleep(for: .milliseconds(150))
+        let audioStart = CMClockGetTime(clock)
+        var reachedPublishing = false
+        for index in 0..<100 {
+            if !receiver.isRunning { break }
+            let state = stream.status.state
+            if state == .publishing { reachedPublishing = true }
+            if case .failed = state { break }
+            feedFrame(UInt64(index + 1))
+            if index == 6 {
+                settings.graphics.titles = [.init(image: title)]
+                stream.update(settings)
+            }
+            stream.submitAudio(pcm, at: audioStart + CMTime(value: Int64(index), timescale: 10))
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let log = (try? String(contentsOf: diagnostic, encoding: .utf8)) ?? ""
+        XCTAssertTrue(reachedPublishing, "\(stream.status), receiver: \(log)")
+        guard !receiver.isRunning else { return XCTFail("Receiver timed out: \(stream.status), \(log)") }
+        XCTAssertEqual(receiver.terminationStatus, 0, log)
+        let asset = AVURLAsset(url: captured)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let videoTrack = try XCTUnwrap(video.first)
+        let audioTrack = try XCTUnwrap(audio.first)
+        let size = try await videoTrack.load(.naturalSize)
+        let videoFormat = try await videoTrack.load(.formatDescriptions)
+        let audioFormat = try await audioTrack.load(.formatDescriptions)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(size, CGSize(width: 1280, height: 720))
+        XCTAssertEqual(videoFormat.first.map(CMFormatDescriptionGetMediaSubType), kCMVideoCodecType_H264)
+        XCTAssertEqual(audioFormat.first.map(CMFormatDescriptionGetMediaSubType), kAudioFormatMPEG4AAC)
+        XCTAssertGreaterThanOrEqual(duration.seconds, 1.8)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let before = try await generator.image(at: CMTime(value: 3, timescale: 10)).image
+        let after = try await generator.image(at: CMTime(value: 15, timescale: 10)).image
+        let beforeColor = try streamSample(before)
+        let afterColor = try streamSample(after)
+        XCTAssertLessThan(beforeColor[0], 20)
+        XCTAssertGreaterThan(afterColor[0], 140)
+        XCTAssertLessThan(afterColor[1], 25)
+    }
+
+    private func streamSample(_ image: CGImage) throws -> [UInt8] {
+        let pixel = try XCTUnwrap(image.cropping(to: CGRect(x: image.width / 2, y: image.height / 8, width: 1, height: 1)))
+        let color = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: color, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let rgba = try XCTUnwrap(context.data)
+        return Array(UnsafeBufferPointer(start: rgba.assumingMemoryBound(to: UInt8.self), count: 4))
+    }
+
+    private func availableLoopbackPort() throws -> UInt16 {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        guard descriptor >= 0 else { throw POSIXError(.EACCES) }
+        defer { close(descriptor) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                guard Darwin.bind(descriptor, socketAddress, length) == 0 else { return Int32(-1) }
+                return getsockname(descriptor, socketAddress, &length)
+            }
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return UInt16(bigEndian: address.sin_port)
+    }
+
     @MainActor
     func testMain10TakeVerifiesEncodedDepthAndRejectsEightBitInput() async throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -97,6 +224,12 @@ final class CameraTakeRecorderTests: XCTestCase {
         let lutBytes = Data(("LUT_3D_SIZE 2\n" + String(repeating: "0.1 0.2 0.3\n", count: 8)).utf8)
         let sourceLUT = try CompositeLUT.parse(lutBytes, name: "Test.cube")
         let studio = StudioModel()
+        let titleURL = parent.appendingPathComponent("title.png")
+        try writeStudioGraphicFixture(to: titleURL, type: .png)
+        await studio.loadGraphic(from: titleURL, into: .title)
+        let titlePlacement = SIMD4<Float>(0.7, 0.8, 0.4, 0.5)
+        let title = try XCTUnwrap(studio.graphicBuses.preview.titles.first)
+        studio.editGraphic(title.id) { $0.layout = titlePlacement }
         let sourceID = UUID()
         let plateFrame = VideoFrame(identifier: 0, captureTime: .zero, hostReceiveTime: .zero,
             colorMetadata: .init(colorPrimaries: nil, transferFunction: nil, yCbCrMatrix: nil),
@@ -106,7 +239,7 @@ final class CameraTakeRecorderTests: XCTestCase {
         let recorder = try CameraTakeRecorder(request: studio.takeSnapshotRequest(),
             parent: parent, sourceID: sourceID, composite: true, preserve10Bit: preserve10Bit,
             sceneSnapshot: TakeSceneSnapshot(scene: studio.renderSettings.scene), compositeLUT: sourceLUT,
-            cleanPlate: preserve10Bit ? nil : plate)
+            cleanPlate: preserve10Bit ? nil : plate, graphics: studio.outputGraphics)
         let capture = CompositeCapture(device: device)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: preserve10Bit ? .rgba16Float : .bgra8Unorm_srgb,
             width: 64, height: 64, mipmapped: false)
@@ -221,6 +354,10 @@ final class CameraTakeRecorderTests: XCTestCase {
         let lutPath = CompositeLUT.takeAssetPath
         XCTAssertEqual(review.manifest.assets.first { $0.role == .lut }?.sha256, sourceLUT.reference.sha256)
         let service = TakeReviewService()
+        let savedGraphics = try TakeGraphics.restore(in: directory, manifest: review.manifest)
+        XCTAssertEqual(savedGraphics.titles.first?.layout, titlePlacement)
+        XCTAssertEqual(savedGraphics.titles.first?.image.pixels, title.image.pixels)
+        XCTAssertNotNil(review.manifest.assets.first { $0.role == .graphicTitle }?.sha256)
         let restoredLUT = try await service.restoreLUT(directory: directory, manifest: review.manifest, relativePath: lutPath)
         XCTAssertEqual(restoredLUT.reference, sourceLUT.reference)
         XCTAssertEqual(restoredLUT.originalBytes, lutBytes)
@@ -235,6 +372,11 @@ final class CameraTakeRecorderTests: XCTestCase {
         XCTAssertEqual(comparison.matte?.width, 64)
         XCTAssertEqual(comparison.composite.width, 64)
         XCTAssertEqual(comparison.cleanPlate?.width, preserve10Bit ? nil : 64)
+        try Data([0]).write(to: directory.appendingPathComponent("title-1.png"))
+        do {
+            _ = try await service.recomposePreview(directory: directory, manifest: review.manifest, startingAt: 0)
+            XCTFail("Recomposition must refuse a graphic modified after inspection")
+        } catch TakeManifest.PlaybackError.modified {}
         if !preserve10Bit {
             try Data([0]).write(to: directory.appendingPathComponent(CleanPlate.path))
             do {

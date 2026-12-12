@@ -38,6 +38,8 @@ struct StudioRenderSettings: Sendable {
     var depthPreview: DepthPreviewInput?
     var depthPreviewFarMeters: Float = 10
     var compositeLUT: CompositeLUT?
+    var graphics = StudioGraphicStack()
+    var graphicPreviewRevision: UUID?
     var cleanPlate: CleanPlate?
     var cleanPlateCalibrationID: UUID?
     var cleanPlateCalibrationRevision: Int?
@@ -1061,6 +1063,12 @@ final class MetalFramePipeline {
             shadowLightIndex: shadowLightIndex.map(UInt32.init) ?? UInt32.max)
         let lut = settings.compositeLUT
         let lutTexture = try compositeLUTTexture(lut)
+        let backgroundLayer = settings.graphics.background.flatMap { $0.isDisplayed ? $0 : nil }
+        let titleLayers = Array(settings.graphics.titles.filter(\.isDisplayed).prefix(StudioGraphicStack.maximumTitles))
+        let graphicBackground = try backgroundLayer.map { try $0.image.texture(on: device) }
+        let graphicTitles = try titleLayers.map { try $0.image.texture(on: device) }
+        let titleLayouts = titleLayers.map(\.layout) + Array(repeating: SIMD4<Float>.zero,
+            count: StudioGraphicStack.maximumTitles - titleLayers.count)
         let blockOutput = protection != .normal && protection != .inputLost || protection == .inputLost && settings.protectMissingInput
         var dirtyFaces: [LocalShadowFace] = []
         if !blockOutput {
@@ -1115,7 +1123,10 @@ final class MetalFramePipeline {
             case "scene":
                 let d = MTLRenderPassDescriptor()
                 d.colorAttachments[0].texture = sceneTexture; d.colorAttachments[0].loadAction = .clear
-                d.colorAttachments[0].storeAction = .store; d.colorAttachments[0].clearColor = MTLClearColor(red: 0.015,green: 0.02,blue: 0.04,alpha: 1)
+                d.colorAttachments[0].storeAction = .store
+                d.colorAttachments[0].clearColor = graphicBackground == nil
+                    ? MTLClearColor(red: 0.015, green: 0.02, blue: 0.04, alpha: 1)
+                    : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
                 d.depthAttachment.texture = sceneDepth; d.depthAttachment.loadAction = .clear; d.depthAttachment.storeAction = occlusionDepth == nil ? .dontCare : .store; d.depthAttachment.clearDepth = 1
                 guard let e = command.makeRenderCommandEncoder(descriptor: d) else { throw StudioAssetError.invalid("scene encoder") }
                 e.label = "Scene-linear PBR"
@@ -1216,6 +1227,15 @@ final class MetalFramePipeline {
                     e.setFragmentTexture(occlusionDepth?.depth ?? fallback, index: 8)
                     e.setFragmentTexture(occlusionDepth?.confidence ?? depthConfidenceFallback, index: 9)
                     e.setFragmentTexture(plateTexture ?? fallback, index: 10)
+                    e.setFragmentTexture(graphicBackground ?? fallback, index: 11)
+                    for index in 0..<StudioGraphicStack.maximumTitles {
+                        e.setFragmentTexture(index < graphicTitles.count ? graphicTitles[index] : fallback, index: 12 + index)
+                    }
+                    var graphics = SIMD2<Float>(Float(graphicTitles.count), backgroundLayer?.layout.w ?? 0)
+                    e.setFragmentBytes(&graphics, length: MemoryLayout<SIMD2<Float>>.stride, index: 7)
+                    titleLayouts.withUnsafeBytes {
+                        e.setFragmentBytes($0.baseAddress!, length: $0.count, index: 8)
+                    }
                     let mode = debugView == .pose ? 0 : (CompositeDebugView.allCases.firstIndex(of: debugView) ?? 0)
                     let hasDebugTexture = showsPlate ? plateTexture != nil : depthTextures != nil
                     var options = SIMD4<Float>(Float(mode), blockOutput ? 1 : 0,

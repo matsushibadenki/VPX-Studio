@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Live compositing must prefer the newest frame. Retaining a queue of stale
 /// frames increases perceived camera latency, so this mailbox keeps one value.
-final class LatestVideoFrameStore {
+final class LatestVideoFrameStore: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: VideoFrame?
     private var selectedSourceID: UUID?

@@ -10,6 +10,9 @@ struct MetalPreviewView: NSViewRepresentable {
     let focalLengthMillimeters: Float
     let radialDistortionK1: Float
     var renderSettings = StudioRenderSettings()
+    var recordsComposite = true
+    var frameRateLimit: Int?
+    var didPresentGraphics: (@Sendable (UUID) -> Void)?
 
     func makeNSView(context: Context) -> MTKView {
         let view = MTKView()
@@ -26,7 +29,9 @@ struct MetalPreviewView: NSViewRepresentable {
             pixelFormat: view.colorPixelFormat,
             depthPixelFormat: view.depthStencilPixelFormat,
             latestVideoFrame: latestVideoFrame,
-            metrics: metrics
+            metrics: metrics,
+            recordsComposite: recordsComposite,
+            didPresentGraphics: didPresentGraphics
         ) else { return view }
         context.coordinator.renderer = renderer
         view.delegate = renderer
@@ -34,7 +39,7 @@ struct MetalPreviewView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
-        nsView.preferredFramesPerSecond = Int(renderSettings.profile.framesPerSecond)
+        nsView.preferredFramesPerSecond = min(Int(renderSettings.profile.framesPerSecond), frameRateLimit ?? Int.max)
         context.coordinator.renderer?.configure(renderSettings)
         context.coordinator.renderer?.setChromaKey(
             enabled: chromaKeyEnabled,

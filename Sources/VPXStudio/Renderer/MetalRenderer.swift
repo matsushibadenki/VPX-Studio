@@ -11,16 +11,22 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private let metrics: RealtimeMetricsStore
     private let settingsLock = NSLock()
     private var storedSettings = StudioRenderSettings()
+    private let recordsComposite: Bool
+    private let didPresentGraphics: (@Sendable (UUID) -> Void)?
+    private let lastPresentedGraphicRevision = OSAllocatedUnfairLock<UUID?>(initialState: nil)
     private let log = Logger(subsystem: "jp.vpxstudio",category: "renderer")
 
     init?(pixelFormat: MTLPixelFormat, depthPixelFormat: MTLPixelFormat,
-          latestVideoFrame: LatestVideoFrameStore, metrics: RealtimeMetricsStore) {
+          latestVideoFrame: LatestVideoFrameStore, metrics: RealtimeMetricsStore, recordsComposite: Bool = true,
+          didPresentGraphics: (@Sendable (UUID) -> Void)? = nil) {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
         do { pipeline = try MetalFramePipeline(device: device,pixelFormat: pixelFormat) }
         catch { Logger(subsystem: "jp.vpxstudio",category: "renderer").error("Pipeline: \(error.localizedDescription)"); return nil }
         capture = CompositeCapture(device: device)
         personMatteWorker = PersonMatteWorker(device: device)
         self.latestVideoFrame = latestVideoFrame; self.metrics = metrics
+        self.recordsComposite = recordsComposite
+        self.didPresentGraphics = didPresentGraphics
         super.init()
     }
 
@@ -36,7 +42,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             settings.personMatte = personMatteWorker.mask(for: frame, source: snapshot.sourceID, now: now)
         }
         do {
-            let recorder = settings.debugView == .composite ? latestVideoFrame.compositeRecorder : nil
+            let recorder = recordsComposite && settings.debugView == .composite ? latestVideoFrame.compositeRecorder : nil
             let recordFrame: ((MTLCommandBuffer, MTLTexture, MTLTexture?, MTLFence, TakeAuxiliaryFrame) -> Void)?
             if let recorder {
                 recordFrame = { command, output, matte, fence, auxiliary in
@@ -49,7 +55,20 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             let command = try pipeline.encode(frame: frame, target: drawable.texture, settings: settings, metrics: metrics,
                 now: now, frameSourceID: snapshot.sourceID, capture10Bit: recorder?.preserve10Bit == true, capture: recordFrame)
             command.present(drawable)
-            let captured = metrics.read().protection == .normal ? frame?.telemetry.captured : nil
+            let protection = metrics.read().protection
+            let canPresentPreview = protection == .normal || (protection == .inputLost && !settings.protectMissingInput)
+            if canPresentPreview, let revision = settings.graphicPreviewRevision, let didPresentGraphics {
+                drawable.addPresentedHandler { [lastPresentedGraphicRevision] drawable in
+                    guard drawable.presentedTime > 0 else { return }
+                    let changed = lastPresentedGraphicRevision.withLock { previous in
+                        guard previous != revision else { return false }
+                        previous = revision
+                        return true
+                    }
+                    if changed { didPresentGraphics(revision) }
+                }
+            }
+            let captured = protection == .normal ? frame?.telemetry.captured : nil
             drawable.addPresentedHandler { [metrics] drawable in
                 metrics.recordPresentation(at: drawable.presentedTime,submitted: now,captureTime: captured)
             }

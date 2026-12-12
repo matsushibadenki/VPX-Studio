@@ -50,12 +50,17 @@ enum StudioStatus {
 final class StudioModel {
     var mode: StudioMode = .build {
         didSet {
+            guard mode == oldValue || (!isPreparingRecording && !recordingGraphicsLocked) else {
+                mode = oldValue
+                return
+            }
             if mode == .live || mode == .record {
                 guard productionBlockerKey == nil else { mode = oldValue; return }
                 debugView = .composite
             } else if mode != .rehearse && debugView == .keyComparison {
                 debugView = .composite
             }
+            if mode != .live { stopLiveStream() }
         }
     }
     var selectedSourceName = ""
@@ -147,6 +152,75 @@ final class StudioModel {
 
     private(set) var savedRecording: URL?
 
+    private var liveStream: LiveStreamSession?
+    private var liveMicrophone: TakeMicrophone?
+    private var liveStreamRequest: UUID?
+    private(set) var streamStatus: LiveStreamSession.Status?
+    private(set) var streamError: LiveStreamFailure?
+    var isStreamingOrStarting: Bool { liveStreamRequest != nil || liveStream != nil }
+    var canStartLiveStream: Bool {
+        guard mode == .live, !isStreamingOrStarting, !isBenchmarkRunning, productionBlockerKey == nil,
+              let id = selectedSourceID, benchmarkSource?.descriptor.id != id else { return false }
+        return deviceRegistry.devices.contains { $0.id == id && $0.state == .connected }
+    }
+
+    func startLiveStream(_ destination: LiveStreamDestination) {
+        guard canStartLiveStream else { return }
+        streamError = nil
+        guard let executable = RTMPPublisher.executable else { streamError = .transportUnavailable; return }
+        let request = UUID()
+        liveStreamRequest = request
+        streamStatus = .init(state: .connecting, videoDrops: 0, audioDrops: 0)
+        Task {
+            do {
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                guard liveStreamRequest == request else { return }
+                guard granted else { throw LiveStreamFailure.microphoneDenied }
+                let frames = realtimeCore.latestVideoFrame
+                let initialSettings = renderSettings
+                let session = try await Task.detached(priority: .userInitiated) {
+                    try LiveStreamSession(destination: destination, executable: executable,
+                        frames: frames, settings: initialSettings)
+                }.value
+                guard liveStreamRequest == request else { session.stop(); return }
+                let microphone = TakeMicrophone { [weak session] buffer, time in session?.submitAudio(buffer, at: time) }
+                liveStream = session
+                liveMicrophone = microphone
+                do { try await microphone.start() }
+                catch { throw LiveStreamFailure.microphoneUnavailable }
+                guard liveStreamRequest == request else { microphone.stop(); session.stop(); return }
+                session.update(renderSettings)
+                session.start()
+                liveStreamRequest = nil
+            } catch {
+                guard liveStreamRequest == request else { return }
+                stopLiveStream()
+                streamError = error as? LiveStreamFailure ?? .encoderFailed
+            }
+        }
+    }
+
+    func stopLiveStream() {
+        liveStreamRequest = nil
+        liveStream?.stop()
+        liveStream = nil
+        liveMicrophone?.stop()
+        liveMicrophone = nil
+        streamStatus = nil
+    }
+
+    private func refreshLiveStream() {
+        guard let liveStream else { return }
+        let status = liveStream.status
+        if case .failed(let failure) = status.state {
+            stopLiveStream()
+            streamError = failure
+        } else {
+            liveStream.update(renderSettings)
+            if streamStatus != status { streamStatus = status }
+        }
+    }
+
     private var microphone: TakeMicrophone?
     private var recordingStartID: UUID?
     var isPreparingRecording: Bool { recordingStartID != nil }
@@ -168,9 +242,11 @@ final class StudioModel {
                 guard recordingStartID == id else { return }
                 guard granted else { throw TakeMicrophone.Failure.permissionDenied }
                 guard canStartCameraRecording, selectedSourceID == sourceID else { return }
+                let graphics = outputGraphics
                 let recorder = try CameraTakeRecorder(request: takeSnapshotRequest(recordingSourceID: sourceID), parent: directory,
                     sourceID: sourceID, composite: true, preserve10Bit: preserve10Bit,
-                    sceneSnapshot: TakeSceneSnapshot(scene: scene), compositeLUT: compositeLUT, cleanPlate: cleanPlate)
+                    sceneSnapshot: TakeSceneSnapshot(scene: scene), compositeLUT: compositeLUT, cleanPlate: cleanPlate,
+                    graphics: graphics)
                 let microphone = TakeMicrophone(recorder: recorder)
                 try await microphone.start()
                 guard recordingStartID == id, canStartCameraRecording, selectedSourceID == sourceID,
@@ -179,6 +255,7 @@ final class StudioModel {
                     return
                 }
                 self.microphone = microphone
+                recordingGraphics = graphics
                 isRecording = true
                 recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds)
             } catch {
@@ -215,6 +292,7 @@ final class StudioModel {
         microphone?.stop()
         microphone = nil
         guard let recorder = realtimeCore.latestVideoFrame.stopRecording() else { return }
+        recordingGraphics = nil
         isRecording = false; isFinalizingRecording = true
         Task {
             defer { isFinalizingRecording = false }
@@ -293,6 +371,96 @@ final class StudioModel {
 
     private(set) var compositeLUT: CompositeLUT?
     private(set) var isLoadingCompositeLUT = false
+    private(set) var graphicBuses = StudioGraphicBuses()
+    private(set) var loadingGraphic: StudioGraphicSlot?
+    private var presentedGraphicRevision: UUID?
+    private var recordingGraphics: StudioGraphicStack?
+    var recordingGraphicsLocked: Bool { recordingGraphics != nil }
+    var canEditGraphics: Bool { loadingGraphic == nil }
+    var canTakeGraphics: Bool {
+        loadingGraphic == nil && !isPreparingRecording && !recordingGraphicsLocked &&
+            graphicBuses.hasChanges && presentedGraphicRevision == graphicBuses.previewRevision
+    }
+
+    var outputGraphics: StudioGraphicStack {
+        if let recordingGraphics { return recordingGraphics }
+        return mode == .live || mode == .record ? graphicBuses.program : graphicBuses.preview
+    }
+
+    var graphicsPreviewSettings: StudioRenderSettings {
+        var settings = renderSettings
+        settings.graphics = graphicBuses.preview
+        settings.graphicPreviewRevision = graphicBuses.previewRevision
+        settings.debugView = .composite
+        return settings
+    }
+
+    func notePresentedGraphics(_ revision: UUID) {
+        guard revision == graphicBuses.previewRevision, presentedGraphicRevision != revision else { return }
+        presentedGraphicRevision = revision
+    }
+
+    func takeGraphics() {
+        guard canTakeGraphics, let presentedGraphicRevision else { return }
+        if graphicBuses.take(presentedGraphicRevision) { liveStream?.update(renderSettings) }
+    }
+
+    func loadGraphic(from url: URL, into slot: StudioGraphicSlot, replacing id: UUID? = nil) async {
+        guard canEditGraphics else { return }
+        if let id {
+            let preview = graphicBuses.preview
+            let exists = slot == .background ? preview.background?.id == id : preview.titles.contains { $0.id == id }
+            guard exists else { return }
+        } else if slot == .title {
+            guard graphicBuses.preview.titles.count < StudioGraphicStack.maximumTitles else { return }
+        }
+        loadingGraphic = slot
+        defer { loadingGraphic = nil }
+        do {
+            let image = try await Task.detached(priority: .userInitiated) { try StudioGraphic.load(url, into: slot) }.value
+            var stack = graphicBuses.preview
+            if let id {
+                stack.edit(id) { $0.image = image }
+            } else if slot == .background {
+                stack.background = .init(image: image)
+            } else {
+                stack.titles.append(.init(image: image))
+            }
+            guard stack.fitsBudget else {
+                graphicImportErrorKey = .graphicsMemoryLimit
+                return
+            }
+            graphicBuses.setPreview(stack)
+        } catch {
+            graphicImportErrorKey = .graphicLoadFailed
+        }
+    }
+
+    var graphicImportErrorKey: LocalizationKey?
+
+    func editGraphic(_ id: UUID, _ edit: (inout StudioGraphicLayer) -> Void) {
+        guard canEditGraphics, graphicBuses.preview[id] != nil else { return }
+        var stack = graphicBuses.preview
+        stack.edit(id, edit)
+        guard let layer = stack[id], StudioGraphicLayer.validates(layer.layout) else { return }
+        graphicBuses.setPreview(stack)
+    }
+
+    func removeGraphic(_ id: UUID) {
+        guard canEditGraphics else { return }
+        var stack = graphicBuses.preview
+        if stack.background?.id == id { stack.background = nil }
+        else { stack.titles.removeAll { $0.id == id } }
+        graphicBuses.setPreview(stack)
+    }
+
+    func moveGraphic(_ id: UUID, by offset: Int) {
+        var stack = graphicBuses.preview
+        guard canEditGraphics, let index = stack.titles.firstIndex(where: { $0.id == id }),
+              stack.titles.indices.contains(index + offset) else { return }
+        stack.titles.swapAt(index, index + offset)
+        graphicBuses.setPreview(stack)
+    }
 
     func loadCompositeLUT(from url: URL) async {
         guard mode != .live, mode != .record, !isRecording, !isPreparingRecording, !isLoadingCompositeLUT else { return }
@@ -437,6 +605,7 @@ final class StudioModel {
         settings.temporalMatteEnabled = temporalMatteEnabled; settings.temporalMatteStrength = temporalMatteStrength
         settings.depthPreviewFarMeters = depthPreviewFarMeters
         settings.compositeLUT = compositeLUT
+        settings.graphics = outputGraphics
         settings.cleanPlate = cleanPlate
         settings.cleanPlateCalibrationID = calibrationProfile?.id
         settings.cleanPlateCalibrationRevision = calibrationProfile?.revision
@@ -879,6 +1048,7 @@ final class StudioModel {
     }
 
     func stopPreview() {
+        stopLiveStream()
         finishCameraRecording()
         cancelCheckerboardSolve()
         if isBenchmarkRunning {
@@ -1025,7 +1195,10 @@ final class StudioModel {
                     diagnosticEvents.observe(stream: .tracking, nodeID: nodeID, state: StreamQuality.lost.rawValue,
                         hostTime: DispatchTime.now().uptimeNanoseconds)
                     recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds)
-                    if selectedSourceID == nodeID { finishCameraRecording() }
+                    if selectedSourceID == nodeID {
+                        stopLiveStream()
+                        finishCameraRecording()
+                    }
                     realtimeCore.latestVideoFrame.endSession(sourceID: nodeID, sessionID: connectionID)
                     realtimeCore.detach(nodeID)
                     deviceRegistry.updateState(for: nodeID, to: .disconnected)
@@ -1042,8 +1215,9 @@ final class StudioModel {
 
     func stopCaptureNodeHost() {
         recordNodeBandwidth(now: DispatchTime.now().uptimeNanoseconds, hostStopping: true)
-        if let selectedSourceID, captureNodeSources[selectedSourceID] != nil { finishCameraRecording() }
         if let selectedSourceID, captureNodeSources[selectedSourceID] != nil {
+            finishCameraRecording()
+            stopLiveStream()
             realtimeCore.latestVideoFrame.selectSource(nil)
             self.selectedSourceID = nil
             selectedSourceName = ""
@@ -1120,6 +1294,7 @@ final class StudioModel {
     }
 
     func refreshMetrics() {
+        refreshLiveStream()
         let now = DispatchTime.now().uptimeNanoseconds
         if isRecording, let id = selectedSourceID {
             realtimeCore.latestVideoFrame.observeRecordingClock(sourceID: id,

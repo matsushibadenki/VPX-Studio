@@ -22,6 +22,7 @@ struct TakeManifest: Codable, Equatable, Sendable {
     struct Asset: Codable, Equatable, Sendable {
         enum Role: String, Codable, Sendable {
             case camera, composite, audio, matte, depth, pose, calibration, scene, color, diagnostics, lut, sourceFrames, cleanPlate
+            case graphicLayout, graphicTitle, graphicBackground
         }
         var role: Role
         var relativePath: String
@@ -87,6 +88,8 @@ struct TakeManifest: Codable, Equatable, Sendable {
                 throw ValidationError.invalidProvenance
             }
         }
+        try TakeGraphics.validate(assets: assets,
+            recording: provenance?.kind == .recording && assets.contains { $0.role == .composite })
         if let provenance {
             guard schemaVersion >= 2 else { throw ValidationError.invalidProvenance }
             try provenance.validate(assets: assets)

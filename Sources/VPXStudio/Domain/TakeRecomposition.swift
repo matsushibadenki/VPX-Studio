@@ -208,6 +208,7 @@ extension TakeReviewService {
 
         let usedLUT = rows.contains { $0.lut?.applied == true }
         let lut = usedLUT ? try restoreLUT(directory: directory, manifest: manifest, relativePath: CompositeLUT.takeAssetPath) : nil
+        let graphics = try TakeGraphics.restore(in: directory, manifest: manifest)
 
         let pixelFormat: MTLPixelFormat = tenBit ? .rgba16Float : .bgra8Unorm_srgb
         let pipeline = try MetalFramePipeline(device: device, pixelFormat: pixelFormat)
@@ -251,6 +252,7 @@ extension TakeReviewService {
                 settings.chromaKey = row.chromaKey ?? config.chromaKey
                 settings.depthOcclusionEnabled = config.depthOcclusionEnabled ?? false
                 settings.compositeLUT = row.lut?.applied == true ? lut : nil
+                settings.graphics = graphics
                 let time = CMTime(value: row.ptsValue, timescale: row.ptsTimescale)
                 let seconds = CMTimeGetSeconds(time)
                 if let pose = row.pose {

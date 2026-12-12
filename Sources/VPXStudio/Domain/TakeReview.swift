@@ -26,6 +26,8 @@ struct TakeReviewSnapshot: Sendable {
         if manifest.provenance?.recording?.lutUsage?.contains(where: { $0.applied }) == true {
             required.append((.lut, CompositeLUT.takeAssetPath))
         }
+        required += manifest.assets.filter { [.graphicLayout, .graphicTitle, .graphicBackground].contains($0.role) }
+            .map { ($0.role, $0.relativePath) }
         let verifiedPaths = Set(results.filter { $0.status == .verified }.map(\.relativePath))
         return required.allSatisfy { role, path in
             verifiedPaths.contains(path) && manifest.assets.contains { $0.role == role && $0.relativePath == path }
@@ -38,12 +40,17 @@ struct TakeReviewSnapshot: Sendable {
             (.calibration, manifest.provenance?.calibration?.relativePath ?? "calibration.json"),
             (.pose, "frames.jsonl"), (.matte, "matte.f16le"), (.depth, "depth.bin"), (.lut, "look.cube"),
             (.cleanPlate, CleanPlate.path)
-        ]
+        ] + [.graphicLayout, .graphicTitle, .graphicBackground].compactMap { role in
+            manifest.assets.contains { $0.role == role } ? (role, nil) : nil
+        }
         let integrity = Dictionary(results.map { ($0.relativePath, $0.status) }, uniquingKeysWith: { _, latest in latest })
         return checks.map { role, path in
             let candidates = manifest.assets.filter { $0.role == role && (path == nil || $0.relativePath == path) }
             let statuses = candidates.map { integrity[$0.relativePath] ?? .unverified }
-            return RecompositionAsset(role: role, status: statuses.contains(.verified) ? .verified : statuses.first ?? .missing)
+            let status = role == .graphicTitle
+                ? statuses.first(where: { $0 != .verified }) ?? statuses.first ?? .missing
+                : statuses.contains(.verified) ? .verified : statuses.first ?? .missing
+            return RecompositionAsset(role: role, status: status)
         }
     }
 }

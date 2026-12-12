@@ -4,9 +4,13 @@ final class TakeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelega
     enum Failure: Error { case unavailable, permissionDenied, startFailed }
     private let queue = DispatchQueue(label: "studio.vpx.take-microphone")
     private let session = AVCaptureSession()
-    private let recorder: CameraTakeRecorder
+    private let publish: @Sendable (CMSampleBuffer, CMTime) -> Void
 
-    init(recorder: CameraTakeRecorder) { self.recorder = recorder }
+    init(publish: @escaping @Sendable (CMSampleBuffer, CMTime) -> Void) { self.publish = publish }
+
+    convenience init(recorder: CameraTakeRecorder) {
+        self.init { buffer, time in recorder.submitAudio(buffer, at: time) }
+    }
 
     func start() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -34,6 +38,6 @@ final class TakeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelega
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let clock = session.synchronizationClock else { return }
         let time = CMSyncConvertTime(sampleBuffer.presentationTimeStamp, from: clock, to: CMClockGetHostTimeClock())
-        recorder.submitAudio(sampleBuffer, at: time)
+        publish(sampleBuffer, time)
     }
 }
