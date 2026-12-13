@@ -26,6 +26,15 @@ swift run VPXStudio
 
 Xcodeで開発する場合は、`Package.swift`を開きます。ThreeXブリッジ込みのmacOSアプリを作成するには、[配布用ビルド手順](docs/PHASE1.md#threexのglb取り込み)を参照してください。
 
+## 撮影からレビューまで
+
+1. **BUILD** でローカルカメラまたはiPhoneを接続し、入力、シーン、品質、入力色を選びます。
+2. **CALIBRATE** で選択したカメラの[校正プロファイル](docs/CHECKERBOARD-CALIBRATION.md)を読み込みます。追跡する場合はステージを固定します。
+3. **REHEARSE** でキーとマットを調整します。画像素材の変更はPreviewで確認してからProgramへ送出します。
+4. シールドで本番前チェックを確認し、**LIVE** または **RECORD** でProgramを監視します。モード選択だけでは配信・収録は始まりません。入力なしのデモ、ベンチマーク、推定校正は準備作業に使えます。
+5. 収録メニューでカメラ単独または音声付き合成を選び、保存先を指定します。準備モードからの合成収録にはPreviewを使います。配信・収録中はモードが固定されます。各停止ボタンで終了してください。
+6. 保存後は **REVIEW** から直近のTakeを開き、SHA-256の照合結果、映像、補助データを確認します。別のTakeも選択できます。
+
 ## 合成レイヤー
 
 左の「画像素材」を開き、SVG／PNGテロップを最大4枚、JPEG／PNG背景を1枚登録します。背景はCGの背後に配置され、テロップはカメラとCGの合成結果に重なります。テロップの順序、位置、サイズ、各画像の表示・不透明度は右のパネルで調整できます。
@@ -42,7 +51,7 @@ CARGO_TARGET_DIR="$PWD/.build/lumapaint-svg" cargo build --locked --release --ma
 
 MacにFFmpegをインストールしてください。Homebrewでは `brew install ffmpeg` で準備できます。
 
-1. 映像入力を接続して選択し、`LIVE` に切り替えます。
+1. 上記の本番前チェックを済ませ、`LIVE` に切り替えます。
 2. ツールバーのアンテナアイコンを開き、配信サービスのサーバーURL（例 `rtmps://host/application`）とストリームキーを別々に入力します。
 3. 配信を開始し、初回はマイクへのアクセスを許可します。停止するときはツールバーの停止アイコンを押します。
 
@@ -57,9 +66,10 @@ Metalの合成結果をSDR 720p・30fpsのH.264と、Macの既定マイクから
 
 - 🟢 [Done] AVFoundationローカル入力とBGRA／8・10-bit YUVのMetal取込。
 - 🟢 [Done] 限定glTFシーン、PBR・影、校正JSON、レンズ補正・breathing、独立マットとSDR合成、LIVE出力保護。
-- 🟢 [Done] ボード対応点からの姿勢・残差計算、校正revision生成・保存、レンズ設定の適用範囲チェック。[入力形式と操作](docs/CHECKERBOARD-CALIBRATION.md)を参照。画像からの自動交点検出はNext、実ボードでの精度認定はPending。
+- 🟢 [Done] ボード対応点からの姿勢・残差計算、校正revision生成・保存、レンズ設定の適用範囲チェック。[入力形式と操作](docs/CHECKERBOARD-CALIBRATION.md)を参照。画像の自動検出は同梱のPythonツールで行います。実ボードでの精度認定はPendingです。
 - 🟢 [Done] iPhone Capture NodeのAVCapture／ARKit排他取得、深度・confidence転送、認証付きUDP Pose／IMU、品質イベントと時刻の不確かさ管理。[Phase 2仕様・起動手順](docs/PHASE2.md)を参照。
 - ⭕️ [Pending] 実iPhoneの署名・権限、LiDAR、Wi-Fi伝送・整列・長時間運用の受入検証。
-- 🔴 [Later] SDI/NDI、外部トラッカー、Take収録、LED wall出力。
+- 🟢 [Done] ハッシュ付きTakeの収録、整合性検査、補助パス比較、再合成。
+- 🔴 [Later] SDI/NDI、LED wall出力。
 
 [Phase 1の操作・対応範囲](docs/PHASE1.md)と[詳細ロードマップ](docs/ROADMAP.md)を参照してください。`Examples/Phase1`にglTFと校正JSONのサンプルを用意しています。校正サンプルは推定値であり、実機測定値ではありません。

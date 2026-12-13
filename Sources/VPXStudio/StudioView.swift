@@ -8,6 +8,7 @@ struct StudioView: View {
     @Bindable var settings: AppSettings
     @State private var showsCaptureNodePairing = false
     @State private var showsLiveStreamSetup = false
+    @State private var showsPreflight = false
     @State private var showsGraphics = false
     @State private var diagnosticsExportError: String?
     @State private var showsDiagnostics = false
@@ -32,7 +33,8 @@ struct StudioView: View {
                         inspector
                     }
                 }
-                .frame(width: showsGraphics ? 336 : 270)
+                .id(studio.mode)
+                .frame(width: showsGraphics ? 336 : 294)
             }
             Divider()
             statusBar
@@ -79,20 +81,40 @@ struct StudioView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 16) {
-            Text("VPX Studio")
-                .font(.title2.weight(.semibold))
-            Picker(localization.text(.mode), selection: $studio.mode) {
-                ForEach(StudioMode.allCases) { mode in
+        HStack(spacing: 10) {
+            Picker(localization.text(.mode), selection: Binding(
+                get: { studio.mode },
+                set: { requested in
+                    guard !studio.modeLocked else { return }
+                    studio.mode = requested
+                    if studio.mode != requested { showsPreflight = true }
+                    else { showsGraphics = false }
+                }
+            )) {
+                ForEach(StudioMode.allCases.filter { $0 != .review }) { mode in
                     Text(localization.text(mode.localizationKey)).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(studio.recordingGraphicsLocked || studio.isPreparingRecording)
-            .help(localization.text(studio.productionBlockerKey ?? .calibrationReady))
-            Spacer(minLength: 16)
-            Button { initialTakeDirectory = nil; showsTakeReview = true } label: { Image(systemName: "checkmark.shield") }
-                .help(localization.text(.takeIntegrity)).accessibilityLabel(localization.text(.takeIntegrity))
+            .labelsHidden()
+            .disabled(studio.modeLocked)
+            .help(localization.text(studio.modeLocked ? .modeLocked : studio.preflight?.reason ?? .preflightReady))
+            Button {
+                initialTakeDirectory = studio.savedRecording
+                showsTakeReview = true
+            } label: {
+                Label(localization.text(.review), systemImage: "film.stack")
+            }
+            .disabled(studio.modeLocked)
+            .help(localization.text(.takeIntegrity))
+            Spacer(minLength: 4)
+            Button { showsPreflight.toggle() } label: {
+                Image(systemName: studio.preflight == nil ? "checkmark.shield.fill" : "exclamationmark.shield")
+                    .foregroundStyle(studio.preflight == nil ? Color.green : Color.orange)
+            }
+            .help(localization.text(studio.preflight?.reason ?? .preflightReady))
+            .accessibilityLabel(localization.text(.preflight))
+            .popover(isPresented: $showsPreflight) { preflightPanel }
             Button { showsNodeMonitor = true } label: { Image(systemName: "network") }
                 .help(localization.text(.nodeMonitor))
                 .accessibilityLabel(localization.text(.nodeMonitor))
@@ -136,17 +158,57 @@ struct StudioView: View {
                 Menu {
                     Button(localization.text(.recordCamera)) { chooseRecordingDirectory(composite: false) }
                     Button(localization.text(.recordCamera10Bit)) { chooseRecordingDirectory(composite: false, preserve10Bit: true) }
+                    Divider()
+                    Text(localization.text(studio.usesProgram ? .graphicsProgram : .graphicsPreview))
                     Button(localization.text(.recordCompositeAudio)) { chooseRecordingDirectory(composite: true) }
+                        .disabled(!studio.canStartCompositeRecording)
                     Button(localization.text(.recordComposite10Bit)) { chooseRecordingDirectory(composite: true, preserve10Bit: true) }
+                        .disabled(!studio.canStartCompositeRecording)
                 } label: {
                     Image(systemName: "record.circle")
                         .accessibilityLabel(localization.text(.record))
                 }
+                .fixedSize()
                 .disabled(!studio.canStartCameraRecording)
-                .help(localization.text(studio.calibrationIssue?.localizationKey ?? .record))
+                .help(localization.text(studio.preflight?.reason ?? .record))
             }
         }
         .padding(.bottom, 12)
+    }
+
+    private var preflightPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(localization.text(.preflight), systemImage: "checklist").font(.headline)
+            if let issue = studio.preflight {
+                Text(localization.text(issue.reason)).fixedSize(horizontal: false, vertical: true)
+                switch issue.destination {
+                case .nodeMonitor:
+                    Button(localization.text(.nodeMonitor)) { showsPreflight = false; showsNodeMonitor = true }
+                case .diagnostics:
+                    Button(localization.text(.diagnosticsHistory)) { showsPreflight = false; showsDiagnostics = true }
+                case .calibration, .settings, .sources:
+                    let target: StudioMode = issue.destination == .calibration ? .calibrate : .build
+                    Button(localization.text(target.localizationKey)) {
+                        showsPreflight = false
+                        studio.mode = target
+                        showsGraphics = false
+                    }
+                    .disabled(studio.modeLocked)
+                }
+            } else {
+                Label(localization.text(.preflightReady), systemImage: "checkmark.circle").foregroundStyle(.green)
+            }
+            if studio.graphicBuses.hasChanges {
+                Divider()
+                Button(localization.text(.graphicsDraft), systemImage: "square.3.layers.3d") {
+                    showsPreflight = false
+                    showsGraphics = true
+                }
+                .help(localization.text(.programDraftHelp))
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
     }
 
     private var liveStreamButton: some View {
@@ -191,18 +253,18 @@ struct StudioView: View {
                 studio.startBenchmark()
             }
             .disabled(studio.isBenchmarkRunning || isProduction)
-            Label(localization.text(.iphoneCaptureNode), systemImage: "iphone")
-            Label(localization.text(.professionalVideoInput), systemImage: "video")
-            Label(localization.text(.externalTracking), systemImage: "scope")
-            Button(localization.text(.connectLocalCamera)) {
+            Divider()
+            Button(localization.text(.connectLocalCamera), systemImage: "video") {
                 studio.connectLocalCamera()
             }
             .buttonStyle(.bordered)
-            Button(localization.text(.startIPhonePairing)) {
+            .disabled(isProduction)
+            Button(localization.text(.startIPhonePairing), systemImage: "iphone") {
                 studio.startCaptureNodeHost()
                 showsCaptureNodePairing = studio.activeCapturePairingCredential != nil
             }
             .buttonStyle(.bordered)
+            .disabled(isProduction)
             Divider()
             if studio.deviceRegistry.devices.isEmpty {
                 Text(localization.text(.noConnectedDevices))
@@ -231,10 +293,6 @@ struct StudioView: View {
                     .accessibilityAddTraits(studio.selectedSourceID == device.id ? .isSelected : [])
                 }
             }
-            Spacer()
-            Text(studio.selectedSourceName.isEmpty ? localization.text(.noInput) : studio.selectedSourceName)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
         .padding(12)
         .sheet(isPresented: $showsCaptureNodePairing) {
@@ -264,44 +322,50 @@ struct StudioView: View {
     }
 
     private var viewport: some View {
-        ZStack(alignment: .topLeading) {
-            MetalPreviewView(
-                latestVideoFrame: studio.realtimeCore.latestVideoFrame,
-                metrics: studio.realtimeCore.metrics,
-                chromaKeyEnabled: studio.chromaKeyEnabled,
-                chromaGreenThreshold: studio.chromaGreenThreshold,
-                chromaGreenSoftness: studio.chromaGreenSoftness,
-                focalLengthMillimeters: studio.focalLengthMillimeters,
-                radialDistortionK1: studio.radialDistortionK1,
-                renderSettings: studio.renderSettings
-            )
-                .aspectRatio(studio.mode == .live ? 16.0 / 9.0 : nil, contentMode: .fit)
-                .clipShape(.rect(cornerRadius: 10))
-                .padding(12)
-            if studio.debugView == .keyComparison && studio.mode == .rehearse && !isProduction {
-                keyComparisonLabels
-                    .padding(12)
-                    .allowsHitTesting(false)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    if showsGraphics && (studio.mode == .live || studio.mode == .record) {
-                        Text(localization.text(.graphicsProgram)).fontWeight(.semibold)
+        MetalPreviewView(
+            latestVideoFrame: studio.realtimeCore.latestVideoFrame,
+            metrics: studio.realtimeCore.metrics,
+            chromaKeyEnabled: studio.chromaKeyEnabled,
+            chromaGreenThreshold: studio.chromaGreenThreshold,
+            chromaGreenSoftness: studio.chromaGreenSoftness,
+            focalLengthMillimeters: studio.focalLengthMillimeters,
+            radialDistortionK1: studio.radialDistortionK1,
+            renderSettings: studio.renderSettings
+        )
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .clipShape(.rect(cornerRadius: 10))
+            .overlay(alignment: .topLeading) {
+                if studio.debugView == .keyComparison && studio.mode == .rehearse && !isProduction {
+                    keyComparisonLabels
+                        .padding(12)
+                        .allowsHitTesting(false)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(localization.text(studio.usesProgram ? .graphicsProgram : .graphicsPreview))
+                                .fontWeight(.semibold)
+                            if studio.graphicBuses.hasChanges {
+                                Button(localization.text(.graphicsDraft), systemImage: "circle.dotted") { showsGraphics = true }
+                                    .buttonStyle(.plain).foregroundStyle(.orange)
+                                    .help(localization.text(.programDraftHelp))
+                            }
+                        }
+                        Text(String(format: "%.1f fps · GPU %.2f ms",studio.frameRate,studio.gpuFrameMilliseconds))
+                        if studio.debugView == .pose && !isProduction {
+                            posePreviewOverlay
+                        }
+                        if studio.outputProtection != .normal && (studio.outputProtection != .inputLost || studio.usesProgram || studio.isRecording) {
+                            Label(localization.text(studio.outputProtection.localizationKey),systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
                     }
-                    Text(String(format: "%.1f fps · GPU %.2f ms",studio.frameRate,studio.gpuFrameMilliseconds))
-                    if studio.debugView == .pose && !isProduction {
-                        posePreviewOverlay
-                    }
-                    if studio.outputProtection != .normal {
-                        Label(localization.text(studio.outputProtection.localizationKey),systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
+                    .font(.caption.monospaced()).foregroundStyle(.white)
+                    .padding(8).background(.black.opacity(0.7),in: RoundedRectangle(cornerRadius: 8)).padding(12)
                 }
-                .font(.caption.monospaced()).foregroundStyle(.white)
-                .padding(8).background(.black.opacity(0.7),in: RoundedRectangle(cornerRadius: 8)).padding(24)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 0)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 16)
     }
 
     private var keyComparisonLabels: some View {
@@ -347,172 +411,292 @@ struct StudioView: View {
     }
 
     private var inspector: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(localization.text(.monitor)).font(.headline)
-            Picker(localization.text(.qualityProfile), selection: $studio.qualityProfile) {
-                Text(localization.text(.liveFast)).tag(LiveQualityProfile.liveFast)
-                Text(localization.text(.liveQuality)).tag(LiveQualityProfile.liveQuality)
-                Text(localization.text(.reviewCinema)).tag(LiveQualityProfile.reviewCinema)
-            }.disabled(isProduction)
-            Picker(localization.text(.inputEncoding), selection: $studio.inputEncoding) {
-                Text(localization.text(.automaticInput)).tag(SDRInputEncoding.automatic)
-                Text("sRGB").tag(SDRInputEncoding.sRGB)
-                Text("Rec.709").tag(SDRInputEncoding.rec709)
-                Text(localization.text(.linearInput)).tag(SDRInputEncoding.linear)
-            }.disabled(isProduction)
-            HStack {
-                Button(localization.text(.loadCompositeLUT), systemImage: "circle.lefthalf.filled") { chooseCompositeLUT() }
-                if let lut = studio.compositeLUT {
-                    Text(lut.reference.name).lineLimit(1).help(lut.reference.name)
-                    Button(localization.text(.clearCompositeLUT), systemImage: "xmark.circle") { studio.clearCompositeLUT() }
-                        .labelStyle(.iconOnly).help(localization.text(.clearCompositeLUT))
+        VStack(alignment: .leading, spacing: 12) {
+            if isProduction {
+                Text(localization.text(.monitor)).font(.headline)
+                if studio.mode == .live {
+                    metric(localization.text(.liveStream), "720p30 · H.264 / AAC")
+                }
+                monitoring
+            } else {
+                switch studio.mode {
+                case .calibrate:
+                    Text(localization.text(.calibrate)).font(.headline)
+                    calibrationControls
+                    debugControls
+                case .rehearse:
+                    Text(localization.text(.rehearse)).font(.headline)
+                    debugControls
+                    keyControls
+                    inputControls
+                default:
+                    Text(localization.text(.build)).font(.headline)
+                    inputControls
+                    debugControls
+                    lensControls
+                }
+                Divider()
+                DisclosureGroup(localization.text(.monitor)) {
+                    VStack(alignment: .leading, spacing: 10) { monitoring }.padding(.top, 8)
                 }
             }
-            .disabled(isProduction || studio.isPreparingRecording || studio.isLoadingCompositeLUT)
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private var inputControls: some View {
+        Picker(localization.text(.qualityProfile), selection: $studio.qualityProfile) {
+            Text(localization.text(.liveFast)).tag(LiveQualityProfile.liveFast)
+            Text(localization.text(.liveQuality)).tag(LiveQualityProfile.liveQuality)
+            Text(localization.text(.reviewCinema)).tag(LiveQualityProfile.reviewCinema)
+        }.disabled(isProduction)
+        Picker(localization.text(.inputEncoding), selection: $studio.inputEncoding) {
+            Text(localization.text(.automaticInput)).tag(SDRInputEncoding.automatic)
+            Text("sRGB").tag(SDRInputEncoding.sRGB)
+            Text("Rec.709").tag(SDRInputEncoding.rec709)
+            Text(localization.text(.linearInput)).tag(SDRInputEncoding.linear)
+        }.disabled(isProduction)
+        HStack {
+            Button(localization.text(.loadCompositeLUT), systemImage: "circle.lefthalf.filled") { chooseCompositeLUT() }
+            if let lut = studio.compositeLUT {
+                Text(lut.reference.name).lineLimit(1).help(lut.reference.name)
+                Button(localization.text(.clearCompositeLUT), systemImage: "xmark.circle") { studio.clearCompositeLUT() }
+                    .labelStyle(.iconOnly).help(localization.text(.clearCompositeLUT))
+            }
+        }
+        .disabled(isProduction || studio.isPreparingRecording || studio.isLoadingCompositeLUT)
+    }
+
+    @ViewBuilder
+    private var debugControls: some View {
+        Picker(localization.text(.debugPass), selection: $studio.debugView) {
+            Text(localization.text(.compositePass)).tag(CompositeDebugView.composite)
+            Text(localization.text(.scenePass)).tag(CompositeDebugView.scene)
+            Text(localization.text(.videoPass)).tag(CompositeDebugView.video)
+            Text(localization.text(.mattePass)).tag(CompositeDebugView.matte)
+            Text(localization.text(.trimapPass)).tag(CompositeDebugView.trimap)
+            Text(localization.text(.depthPass)).tag(CompositeDebugView.depth)
+            Text(localization.text(.depthConfidencePass)).tag(CompositeDebugView.depthConfidence)
+            Text(localization.text(.lensComparisonPass)).tag(CompositeDebugView.lensCorrection)
+            Text(localization.text(.colorComparisonPass)).tag(CompositeDebugView.colorConversion)
+            if studio.mode == .rehearse {
+                Text(localization.text(.keyComparison)).tag(CompositeDebugView.keyComparison)
+            }
+            Text(localization.text(.posePreviewPass)).tag(CompositeDebugView.pose)
+            if studio.cleanPlate != nil {
+                Text(localization.text(.cleanPlateComparison)).tag(CompositeDebugView.cleanPlate)
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel(localization.text(.debugPass))
+        .help(localization.text(.debugPass))
+        .disabled(isProduction)
+        if studio.debugView == .cleanPlate {
+            let help = localization.text(.cleanPlateComparisonHelp)
+            Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+        }
+        if studio.debugView == .trimap {
+            let help = localization.text(.trimapHelp)
+            Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+        }
+        if studio.debugView == .lensCorrection || studio.debugView == .colorConversion {
+            let help = localization.text(studio.debugView == .lensCorrection ? .lensComparisonHelp : .colorComparisonHelp)
+            Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+        }
+        if studio.debugView == .depth || studio.debugView == .depthConfidence {
             HStack {
-                Button(localization.text(.captureCleanPlate), systemImage: "photo.badge.plus") {
-                    studio.captureCleanPlate()
-                }
-                .disabled(!studio.canCaptureCleanPlate)
-                .help(localization.text(.captureCleanPlateHelp))
-                if studio.cleanPlate != nil {
-                    if let state = studio.cleanPlateState {
-                        Image(systemName: state == .matched ? "checkmark.circle" : "exclamationmark.circle")
-                            .help(localization.text(state.localizationKey))
-                            .accessibilityLabel(localization.text(state.localizationKey))
+                Image(systemName: "info.circle")
+                    .help(localization.text(.depthPreviewHelp))
+                    .accessibilityLabel(localization.text(.depthPreviewHelp))
+                if let depth = studio.depthPreviewTelemetry, depth.available {
+                    Text("\(depth.width ?? 0) × \(depth.height ?? 0)").font(.caption.monospacedDigit())
+                    if depth.sameARKitFrame == true {
+                        Image(systemName: "link").help(localization.text(.depthSameARKitFrame))
+                            .accessibilityLabel(localization.text(.depthSameARKitFrame))
                     }
-                    Button(localization.text(.clearCleanPlate), systemImage: "xmark.circle") { studio.clearCleanPlate() }
-                        .labelStyle(.iconOnly)
-                        .disabled(!studio.canRestoreTakeScene)
-                        .help(localization.text(.clearCleanPlate))
+                } else {
+                    Text(localization.text(.depthPreviewMissing)).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Picker(localization.text(.debugPass), selection: $studio.debugView) {
-                Text(localization.text(.compositePass)).tag(CompositeDebugView.composite)
-                Text(localization.text(.scenePass)).tag(CompositeDebugView.scene)
-                Text(localization.text(.videoPass)).tag(CompositeDebugView.video)
-                Text(localization.text(.mattePass)).tag(CompositeDebugView.matte)
-                Text(localization.text(.trimapPass)).tag(CompositeDebugView.trimap)
-                Text(localization.text(.depthPass)).tag(CompositeDebugView.depth)
-                Text(localization.text(.depthConfidencePass)).tag(CompositeDebugView.depthConfidence)
-                Text(localization.text(.lensComparisonPass)).tag(CompositeDebugView.lensCorrection)
-                Text(localization.text(.colorComparisonPass)).tag(CompositeDebugView.colorConversion)
-                if studio.mode == .rehearse {
-                    Text(localization.text(.keyComparison)).tag(CompositeDebugView.keyComparison)
-                }
-                Text(localization.text(.posePreviewPass)).tag(CompositeDebugView.pose)
-                if studio.cleanPlate != nil {
-                    Text(localization.text(.cleanPlateComparison)).tag(CompositeDebugView.cleanPlate)
-                }
-            }
-            .labelsHidden()
-            .accessibilityLabel(localization.text(.debugPass))
-            .help(localization.text(.debugPass))
-            .disabled(isProduction)
-            if studio.debugView == .cleanPlate {
-                let help = localization.text(.cleanPlateComparisonHelp)
-                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
-            }
-            if studio.debugView == .trimap {
-                let help = localization.text(.trimapHelp)
-                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
-            }
-            if studio.debugView == .lensCorrection || studio.debugView == .colorConversion {
-                let help = localization.text(studio.debugView == .lensCorrection ? .lensComparisonHelp : .colorComparisonHelp)
-                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
-            }
-            if studio.debugView == .depth || studio.debugView == .depthConfidence {
-                HStack {
-                    Image(systemName: "info.circle")
-                        .help(localization.text(.depthPreviewHelp))
-                        .accessibilityLabel(localization.text(.depthPreviewHelp))
-                    if let depth = studio.depthPreviewTelemetry, depth.available {
-                        Text("\(depth.width ?? 0) × \(depth.height ?? 0)").font(.caption.monospacedDigit())
-                        if depth.sameARKitFrame == true {
-                            Image(systemName: "link").help(localization.text(.depthSameARKitFrame))
-                                .accessibilityLabel(localization.text(.depthSameARKitFrame))
-                        }
-                    } else {
-                        Text(localization.text(.depthPreviewMissing)).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if studio.debugView == .depth {
-                    chromaControl(localization.text(.depthPreviewFar),value: $studio.depthPreviewFarMeters,range: 0.5...20)
-                        .disabled(isProduction)
-                }
-                if let age = studio.depthPreviewTelemetry?.ageMilliseconds {
-                    metric(localization.text(.depthPreviewAge),String(format: "%.1f ms",age))
-                }
-            }
-            HStack {
-                Button(localization.text(.loadCalibration),systemImage: "camera.metering.matrix") { chooseAsset(isScene: false) }
+            if studio.debugView == .depth {
+                chromaControl(localization.text(.depthPreviewFar),value: $studio.depthPreviewFarMeters,range: 0.5...20)
                     .disabled(isProduction)
-                Button {
-                    guard let id = studio.selectedSourceID else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(id.uuidString, forType: .string)
-                } label: { Image(systemName: "doc.on.doc") }
-                .disabled(studio.selectedSourceID == nil)
-                .help(localization.text(.copyCameraID))
-                .accessibilityLabel(localization.text(.copyCameraID))
             }
-            Button(localization.text(.resetTrackingOrigin),systemImage: "scope") { studio.resetTrackingOrigin() }
+            if let age = studio.depthPreviewTelemetry?.ageMilliseconds {
+                metric(localization.text(.depthPreviewAge),String(format: "%.1f ms",age))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var calibrationControls: some View {
+        HStack {
+            Button(localization.text(.loadCalibration),systemImage: "camera.metering.matrix") { chooseAsset(isScene: false) }
                 .disabled(isProduction)
+            Button {
+                guard let id = studio.selectedSourceID else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(id.uuidString, forType: .string)
+            } label: { Image(systemName: "doc.on.doc") }
+            .disabled(studio.selectedSourceID == nil)
+            .help(localization.text(.copyCameraID))
+            .accessibilityLabel(localization.text(.copyCameraID))
+        }
+        Button(localization.text(.resetTrackingOrigin),systemImage: "scope") { studio.resetTrackingOrigin() }
+            .disabled(isProduction)
+        HStack {
+            Button(localization.text(.solveCheckerboard),systemImage: "checkerboard.rectangle") { chooseCheckerboard() }
+                .disabled(!studio.canSolveCheckerboard)
+            Image(systemName: "info.circle")
+                .help(localization.text(.checkerboardHelp))
+                .accessibilityLabel(localization.text(.checkerboardHelp))
+        }
+        if studio.isSolvingCheckerboard {
+            ProgressView(localization.text(.checkerboardSolving)).controlSize(.small)
+        }
+        if let error = studio.checkerboardError {
+            Text(localization.text(error.localizationKey)).font(.caption).foregroundStyle(.orange)
+        }
+        HStack {
+            Button(localization.text(.registerStage), systemImage: "viewfinder") { studio.registerStage() }
+                .disabled(!studio.canRegisterStage)
+            Image(systemName: "info.circle")
+                .help(localization.text(.registerStageHelp))
+                .accessibilityLabel(localization.text(.registerStageHelp))
+            Button { saveCalibration() } label: { Image(systemName: "square.and.arrow.up") }
+                .disabled(studio.calibrationProfile == nil || isProduction || studio.isSolvingCheckerboard)
+                .help(localization.text(.saveCalibration))
+                .accessibilityLabel(localization.text(.saveCalibration))
+        }
+        if let calibration = studio.cameraCalibration {
             HStack {
-                Button(localization.text(.solveCheckerboard),systemImage: "checkerboard.rectangle") { chooseCheckerboard() }
-                    .disabled(!studio.canSolveCheckerboard)
-                Image(systemName: "info.circle")
-                    .help(localization.text(.checkerboardHelp))
-                    .accessibilityLabel(localization.text(.checkerboardHelp))
+                Text(calibration.name).font(.caption).lineLimit(1).help(calibration.name)
+                Button { studio.clearCalibration() } label: { Image(systemName: "xmark.circle") }
+                    .help(localization.text(.clearCalibration)).accessibilityLabel(localization.text(.clearCalibration))
+                    .disabled(isProduction)
             }
-            if studio.isSolvingCheckerboard {
-                ProgressView(localization.text(.checkerboardSolving)).controlSize(.small)
+        }
+        Label(localization.text(studio.calibrationIssue?.localizationKey ?? .calibrationReady),
+              systemImage: studio.calibrationIssue == nil ? "checkmark.shield" : "exclamationmark.shield")
+            .font(.caption).foregroundStyle(studio.calibrationIssue == nil ? Color.green : Color.orange)
+        if let profile = studio.calibrationProfile {
+            if let measurement = profile.intrinsicsMeasurement {
+                metric(localization.text(.checkerboardIntrinsicRMSE),
+                       String(format: "%.2f px", measurement.reprojectionRMSEPixels))
+                metric(localization.text(.checkerboardViewCount), String(measurement.viewRMSEPixels.count))
             }
-            if let error = studio.checkerboardError {
-                Text(localization.text(error.localizationKey)).font(.caption).foregroundStyle(.orange)
+            if let measurement = profile.checkerboardMeasurement {
+                Label(localization.text(.checkerboardMeasured),systemImage: "checkerboard.rectangle")
+                    .font(.caption)
+                metric(localization.text(.checkerboardMaximumResidual),String(format: "%.2f px",measurement.maximumResidualPixels))
             }
-            HStack {
-                Button(localization.text(.registerStage), systemImage: "viewfinder") { studio.registerStage() }
-                    .disabled(!studio.canRegisterStage)
-                Image(systemName: "info.circle")
-                    .help(localization.text(.registerStageHelp))
-                    .accessibilityLabel(localization.text(.registerStageHelp))
-                Button { saveCalibration() } label: { Image(systemName: "square.and.arrow.up") }
-                    .disabled(studio.calibrationProfile == nil || isProduction || studio.isSolvingCheckerboard)
-                    .help(localization.text(.saveCalibration))
-                    .accessibilityLabel(localization.text(.saveCalibration))
+            if let registration = profile.stageRegistration {
+                metric(localization.text(.stageAnchoredAt), registration.anchoredAt.formatted(date: .abbreviated, time: .shortened))
             }
-            if let calibration = studio.cameraCalibration {
-                HStack {
-                    Text(calibration.name).font(.caption).lineLimit(1).help(calibration.name)
-                    Button { studio.clearCalibration() } label: { Image(systemName: "xmark.circle") }
-                        .help(localization.text(.clearCalibration)).accessibilityLabel(localization.text(.clearCalibration))
-                        .disabled(isProduction)
+            metric(localization.text(.calibrationRMSE), String(format: "%.2f px", profile.reprojectionRMSEPixels))
+            metric(localization.text(.calibrationValidated), profile.validatedAt.formatted(date: .abbreviated, time: .shortened))
+        }
+        chromaControl(localization.text(.focusDistance),value: $studio.focusDistanceMeters,range: 0.1...20)
+            .disabled(studio.cameraCalibration?.breathing.isEmpty != false || isProduction)
+        lensControls
+    }
+
+    @ViewBuilder
+    private var lensControls: some View {
+        focalLengthControl
+            .disabled(studio.cameraCalibration != nil || isProduction)
+        radialDistortionControl
+            .disabled(studio.cameraCalibration != nil || isProduction)
+    }
+
+    @ViewBuilder
+    private var keyControls: some View {
+        HStack {
+            Button(localization.text(.captureCleanPlate), systemImage: "photo.badge.plus") {
+                studio.captureCleanPlate()
+            }
+            .disabled(!studio.canCaptureCleanPlate)
+            .help(localization.text(.captureCleanPlateHelp))
+            if studio.cleanPlate != nil {
+                if let state = studio.cleanPlateState {
+                    Image(systemName: state == .matched ? "checkmark.circle" : "exclamationmark.circle")
+                        .help(localization.text(state.localizationKey))
+                        .accessibilityLabel(localization.text(state.localizationKey))
                 }
+                Button(localization.text(.clearCleanPlate), systemImage: "xmark.circle") { studio.clearCleanPlate() }
+                    .labelStyle(.iconOnly)
+                    .disabled(!studio.canRestoreTakeScene)
+                    .help(localization.text(.clearCleanPlate))
             }
-            Label(localization.text(studio.calibrationIssue?.localizationKey ?? .calibrationReady),
-                  systemImage: studio.calibrationIssue == nil ? "checkmark.shield" : "exclamationmark.shield")
-                .font(.caption).foregroundStyle(studio.calibrationIssue == nil ? Color.green : Color.orange)
-            if let profile = studio.calibrationProfile {
-                if let measurement = profile.intrinsicsMeasurement {
-                    metric(localization.text(.checkerboardIntrinsicRMSE),
-                           String(format: "%.2f px", measurement.reprojectionRMSEPixels))
-                    metric(localization.text(.checkerboardViewCount), String(measurement.viewRMSEPixels.count))
-                }
-                if let measurement = profile.checkerboardMeasurement {
-                    Label(localization.text(.checkerboardMeasured),systemImage: "checkerboard.rectangle")
-                        .font(.caption)
-                    metric(localization.text(.checkerboardMaximumResidual),String(format: "%.2f px",measurement.maximumResidualPixels))
-                }
-                if let registration = profile.stageRegistration {
-                    metric(localization.text(.stageAnchoredAt), registration.anchoredAt.formatted(date: .abbreviated, time: .shortened))
-                }
-                metric(localization.text(.calibrationRMSE), String(format: "%.2f px", profile.reprojectionRMSEPixels))
-                metric(localization.text(.calibrationValidated), profile.validatedAt.formatted(date: .abbreviated, time: .shortened))
+        }
+        Toggle(localization.text(.chromaKey), isOn: $studio.chromaKeyEnabled)
+        chromaControl(
+            localization.text(.greenThreshold),
+            value: $studio.chromaGreenThreshold,
+            range: 0.02...0.45
+        )
+        .disabled(!studio.chromaKeyEnabled)
+        chromaControl(
+            localization.text(.edgeSoftness),
+            value: $studio.chromaGreenSoftness,
+            range: 0.01...0.45
+        )
+        .disabled(!studio.chromaKeyEnabled)
+        chromaControl(
+            localization.text(.despillStrength),
+            value: $studio.chromaDespillStrength,
+            range: ChromaKeySettings.despillRange
+        )
+        .disabled(!studio.chromaKeyEnabled)
+        .help(localization.text(.despillStrengthHelp))
+        HStack {
+            Toggle(localization.text(.temporalMatte), isOn: $studio.temporalMatteEnabled)
+                .disabled(!studio.chromaKeyEnabled || isProduction)
+            Image(systemName: "info.circle")
+                .help(localization.text(.temporalMatteHelp))
+                .accessibilityLabel(localization.text(.temporalMatteHelp))
+        }
+        HStack {
+            Toggle(localization.text(.personMatte), isOn: $studio.personMatteEnabled)
+                .disabled(!studio.chromaKeyEnabled || isProduction)
+            let help = localization.text(.personMatteHelp)
+            Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+        }
+        HStack {
+            Toggle(localization.text(.depthOcclusion), isOn: $studio.depthOcclusionEnabled).disabled(isProduction)
+            let help = localization.text(.depthOcclusionHelp)
+            Image(systemName: "info.circle").help(help).accessibilityLabel(help)
+        }
+        if studio.temporalMatteEnabled {
+            chromaControl(localization.text(.temporalMatteStrength), value: $studio.temporalMatteStrength, range: 0...0.8)
+                .disabled(!studio.chromaKeyEnabled || isProduction)
+            if let mode = studio.temporalMatteMode {
+                Text(localization.text(mode.localizationKey)).font(.caption).foregroundStyle(.secondary)
             }
-            chromaControl(localization.text(.focusDistance),value: $studio.focusDistanceMeters,range: 0.1...20)
-                .disabled(studio.cameraCalibration?.breathing.isEmpty != false || isProduction)
-            metric(localization.text(.renderer), studio.rendererStatus.text(localization))
+        }
+    }
+
+    @ViewBuilder
+    private var monitoring: some View {
+        metric(localization.text(.renderer), studio.rendererStatus.text(localization))
+        metric(localization.text(.frameRate), String(format: "%.1f fps", studio.frameRate))
+        metric(localization.text(.latency), String(format: "%.1f ms", studio.latencyMilliseconds))
+        metric(localization.text(.gpuFrameTime), String(format: "%.2f ms", studio.gpuFrameMilliseconds))
+        metric(localization.text(.droppedFrames), String(studio.droppedFrameEstimate))
+        metric(
+            localization.text(.inputColor),
+            studio.inputColorMetadata.isEmpty ? "—" : studio.inputColorMetadata
+        )
+        metric(
+            localization.text(.projectTarget),
+            studio.projectConfiguration.liveVideoProfile.name
+        )
+        metric(
+            localization.text(.stageSpace),
+            "+X / +Y / -Z · m"
+        )
+        if studio.usesTracking {
             metric(localization.text(.tracking), localization.text(trackingQualityKey))
             metric(localization.text(.poseRejected), String(studio.poseRejectedCount))
             if let alignment = studio.poseAlignmentTelemetry {
@@ -533,8 +717,6 @@ struct StudioView: View {
                     .help(localization.text(rejection.localizationKey))
                     .accessibilityLabel(localization.text(rejection.localizationKey))
             }
-            metric(localization.text(.frameRate), String(format: "%.1f fps", studio.frameRate))
-            metric(localization.text(.latency), String(format: "%.1f ms", studio.latencyMilliseconds))
             metric(localization.text(.clockOffset), String(format: "%.2f ms", studio.clockOffsetMilliseconds))
             metric(localization.text(.networkRTT), String(format: "%.2f ms", studio.networkRoundTripMilliseconds))
             metric(localization.text(.networkJitter), String(format: "%.2f ms", studio.networkJitterMilliseconds))
@@ -542,73 +724,7 @@ struct StudioView: View {
             metric(localization.text(.depthConfidence), studio.depthConfidencePercent.map { String(format: "%.1f%%", $0) } ?? "—")
             metric(localization.text(.trackingReason), studio.trackingReason.map { localization.trackingReason($0) } ?? "—")
             metric(localization.text(.clockDrift), String(format: "%.1f ppm", studio.clockDriftPartsPerMillion))
-            metric(localization.text(.gpuFrameTime), String(format: "%.2f ms", studio.gpuFrameMilliseconds))
-            metric(localization.text(.droppedFrames), String(studio.droppedFrameEstimate))
-            metric(
-                localization.text(.inputColor),
-                studio.inputColorMetadata.isEmpty ? "—" : studio.inputColorMetadata
-            )
-            metric(
-                localization.text(.videoProfile),
-                studio.projectConfiguration.liveVideoProfile.name
-            )
-            metric(
-                localization.text(.stageSpace),
-                "+X / +Y / -Z · m"
-            )
-            Divider()
-            Toggle(localization.text(.chromaKey), isOn: $studio.chromaKeyEnabled)
-            chromaControl(
-                localization.text(.greenThreshold),
-                value: $studio.chromaGreenThreshold,
-                range: 0.02...0.45
-            )
-            .disabled(!studio.chromaKeyEnabled)
-            chromaControl(
-                localization.text(.edgeSoftness),
-                value: $studio.chromaGreenSoftness,
-                range: 0.01...0.45
-            )
-            .disabled(!studio.chromaKeyEnabled)
-            chromaControl(
-                localization.text(.despillStrength),
-                value: $studio.chromaDespillStrength,
-                range: ChromaKeySettings.despillRange
-            )
-            .disabled(!studio.chromaKeyEnabled)
-            .help(localization.text(.despillStrengthHelp))
-            HStack {
-                Toggle(localization.text(.temporalMatte), isOn: $studio.temporalMatteEnabled)
-                    .disabled(!studio.chromaKeyEnabled || isProduction)
-                Image(systemName: "info.circle")
-                    .help(localization.text(.temporalMatteHelp))
-                    .accessibilityLabel(localization.text(.temporalMatteHelp))
-            }
-            HStack {
-                Toggle(localization.text(.personMatte), isOn: $studio.personMatteEnabled)
-                    .disabled(!studio.chromaKeyEnabled || isProduction)
-                let help = localization.text(.personMatteHelp)
-                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
-            }
-            HStack {
-                Toggle(localization.text(.depthOcclusion), isOn: $studio.depthOcclusionEnabled).disabled(isProduction)
-                let help = localization.text(.depthOcclusionHelp)
-                Image(systemName: "info.circle").help(help).accessibilityLabel(help)
-            }
-            if studio.temporalMatteEnabled {
-                chromaControl(localization.text(.temporalMatteStrength), value: $studio.temporalMatteStrength, range: 0...0.8)
-                    .disabled(!studio.chromaKeyEnabled || isProduction)
-                if let mode = studio.temporalMatteMode {
-                    Text(localization.text(mode.localizationKey)).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            focalLengthControl
-                .disabled(studio.cameraCalibration != nil || isProduction)
-            radialDistortionControl
-                .disabled(studio.cameraCalibration != nil || isProduction)
-            Spacer()
         }
-        .padding(12)
     }
 
     private var statusBar: some View {
@@ -645,16 +761,24 @@ struct StudioView: View {
                     .help(localization.text(.recordingDrops))
                     .accessibilityLabel(localization.text(.recordingDrops))
             }
-            if studio.inputHealth != .active {
-                Label(localization.text(studio.inputHealth == .stale ? .videoInputStale : .noInput),
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+            if studio.isRecording || studio.isFinalizingRecording {
+                Label(localization.text(studio.isRecording ? .recording : .finalizingTake), systemImage: "record.circle.fill")
+                    .foregroundStyle(studio.isRecording ? Color.red : Color.secondary)
             }
-            Label(studio.outputProtection != .normal ? localization.text(studio.outputProtection.localizationKey) :
-                    localization.text(studio.isFinalizingRecording ? .finalizingTake : studio.isRecording ? .recording : .ready),
-                  systemImage: studio.outputProtection != .normal ? "shield.lefthalf.filled" : studio.isRecording ? "record.circle.fill" : "checkmark.circle")
+            if let status = studio.streamStatus, status.protection != .normal {
+                Label(localization.text(status.protection.localizationKey), systemImage: "antenna.radiowaves.left.and.right.slash")
+                    .foregroundStyle(.orange)
+                    .help(localization.text(.liveStream))
+            } else if let issue = studio.preflight {
+                Button { showsPreflight = true } label: {
+                    Label(localization.text(issue.reason), systemImage: "exclamationmark.shield")
+                        .lineLimit(1).foregroundStyle(.orange)
+                }.buttonStyle(.plain).help(localization.text(issue.reason))
+            } else {
+                Label(localization.text(.preflightReady), systemImage: "checkmark.shield")
+            }
             Spacer()
-            if let url = studio.savedRecording {
+            if let url = studio.savedRecording, !studio.modeLocked {
                 Button {
                     initialTakeDirectory = url
                     showsTakeReview = true
@@ -679,7 +803,7 @@ struct StudioView: View {
         }
     }
 
-    private var isProduction: Bool { studio.mode == .live || studio.mode == .record || studio.isRecording }
+    private var isProduction: Bool { !studio.canEditSetup }
 
     private func chooseCompositeLUT() {
         let panel = NSOpenPanel()

@@ -48,26 +48,27 @@ enum StudioStatus {
 
 @MainActor @Observable
 final class StudioModel {
-    var mode: StudioMode = .build {
-        didSet {
-            guard mode == oldValue || (!isPreparingRecording && !recordingGraphicsLocked) else {
-                mode = oldValue
-                return
-            }
-            if mode == .live || mode == .record {
-                guard productionBlockerKey == nil else { mode = oldValue; return }
+    private var currentMode: StudioMode = .build
+    var mode: StudioMode {
+        get { currentMode }
+        set {
+            guard currentMode != newValue, !modeLocked, newValue != .review else { return }
+            if newValue == .live || newValue == .record {
+                preflight = checkProduction()
+                guard preflight == nil else { return }
                 debugView = .composite
-            } else if mode != .rehearse && debugView == .keyComparison {
+            } else if newValue != .rehearse && debugView == .keyComparison {
                 debugView = .composite
             }
-            if mode != .live { stopLiveStream() }
+            currentMode = newValue
+            if newValue != .live { streamError = nil }
         }
     }
     var selectedSourceName = ""
     private(set) var selectedSourceID: UUID?
 
     func selectSource(_ id: UUID) {
-        guard mode != .live, mode != .record, !isRecording else { return }
+        guard canEditSetup else { return }
         guard let device = deviceRegistry.devices.first(where: { $0.id == id }),
               device.canSelectVideo else { return }
         cancelCheckerboardSolve()
@@ -84,18 +85,46 @@ final class StudioModel {
         realtimeCore.latestVideoFrame.selectSource(id)
         if adaptivePauseOwners.contains(id) { requestNodeMedia(false, nodeID: id, automatic: true) }
     }
-    var productionBlockerKey: LocalizationKey? {
-        if let id = selectedSourceID {
-            if mediaControls[id]?.readyForProduction == false { return .nodeMediaProductionBlocked }
-            if let quality = adaptiveControls[id],
-               quality.quality != .standard || quality.requested != nil || quality.isUncertain {
-                return .adaptiveProductionBlocked
-            }
+    var modeLocked: Bool { isRecording || isPreparingRecording || isStreamingOrStarting }
+    var usesTracking: Bool { selectedTrackingNodeID != nil }
+    var usesProgram: Bool { mode == .live || mode == .record }
+
+    // UI samples at the diagnostics cadence. Each transition checks a fresh snapshot.
+    private(set) var preflight: ProductionIssue? = .init(.noInput, .sources)
+    var productionBlockerKey: LocalizationKey? { checkProduction()?.reason }
+
+    func checkProduction(cameraOnly: Bool = false) -> ProductionIssue? {
+        guard let id = selectedSourceID, deviceRegistry.devices.contains(where: { $0.id == id && $0.canSelectVideo }),
+              !isBenchmarkRunning, benchmarkSource?.descriptor.id != id else { return .init(.preflightInput, .sources) }
+        if mediaControls[id]?.readyForProduction == false { return .init(.nodeMediaProductionBlocked, .nodeMonitor) }
+        if let quality = adaptiveControls[id],
+           quality.quality != .standard || quality.requested != nil || quality.isUncertain {
+            return .init(.adaptiveProductionBlocked, .nodeMonitor)
         }
-        return calibrationIssue?.localizationKey
+        let snapshot = realtimeCore.latestVideoFrame.readSnapshot()
+        guard snapshot.sourceID == id else { return .init(.noInput, .sources) }
+        let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        if let issue = ProductionIssue.video(snapshot.frame, now: now, profile: qualityProfile,
+                                             encoding: cameraOnly ? nil : inputEncoding) { return issue }
+        if let issue = calibrationIssue(for: snapshot.frame) { return .init(issue.localizationKey, .calibration) }
+        // An isolated camera Take does not depend on the preview GPU or compositing.
+        if cameraOnly { return nil }
+        if qualityProfile == .reviewCinema { return .init(.preflightProfile, .settings) }
+        if let node = selectedTrackingNodeID {
+            let time = DispatchTime.now().uptimeNanoseconds
+            let clock = ClockFreshness.evaluate(lastAccepted: clockLastAccepted[node], now: time)
+            let quality = (poseHealth[node] ?? PoseHealth()).effectiveQuality(
+                now: time, clock: clock, timeoutSeconds: qualityProfile.poseTimeoutSeconds)
+            let alignment = renderSettings.poseAlignment
+            let aligned = alignment?.sourceID == id &&
+                alignment?.resolve(videoCaptureTime: snapshot.frame?.telemetry.captured, now: now) != nil
+            if let issue = ProductionIssue.tracking(clock: clock, quality: quality, aligned: aligned) { return issue }
+        }
+        return ProductionIssue.preview(realtimeCore.metrics.read(), sourceID: id, now: now)
     }
 
-    var canChangeNodeRole: Bool { mode != .live && mode != .record && !isRecording && !isPreparingRecording }
+    var canEditSetup: Bool { !usesProgram && !modeLocked }
+    var canChangeNodeRole: Bool { canEditSetup }
 
     func setNodeRole(_ role: DeviceRole, for id: UUID) {
         guard canChangeNodeRole, let source = captureNodeSources[id],
@@ -147,7 +176,8 @@ final class StudioModel {
     private(set) var recordingSecondsRemaining: Int?
     private(set) var recordingDroppedFrames = 0
     var recordingErrorKey: LocalizationKey? {
-        recordingError == String(describing: CameraTakeRecorder.Failure.insufficientStorage) ? .recordingLowStorage : nil
+        if recordingError == LocalizationKey.preflightInterrupted.rawValue { return .preflightInterrupted }
+        return recordingError == String(describing: CameraTakeRecorder.Failure.insufficientStorage) ? .recordingLowStorage : nil
     }
 
     private(set) var savedRecording: URL?
@@ -165,17 +195,19 @@ final class StudioModel {
     }
 
     func startLiveStream(_ destination: LiveStreamDestination) {
-        guard canStartLiveStream else { return }
+        guard canStartLiveStream, let sourceID = selectedSourceID else { return }
         streamError = nil
         guard let executable = RTMPPublisher.executable else { streamError = .transportUnavailable; return }
         let request = UUID()
         liveStreamRequest = request
         streamStatus = .init(state: .connecting, videoDrops: 0, audioDrops: 0)
         Task {
+            guard liveStreamRequest == request else { return }
             do {
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 guard liveStreamRequest == request else { return }
                 guard granted else { throw LiveStreamFailure.microphoneDenied }
+                guard selectedSourceID == sourceID, productionBlockerKey == nil else { throw LiveStreamFailure.preflightFailed }
                 let frames = realtimeCore.latestVideoFrame
                 let initialSettings = renderSettings
                 let session = try await Task.detached(priority: .userInitiated) {
@@ -189,6 +221,7 @@ final class StudioModel {
                 do { try await microphone.start() }
                 catch { throw LiveStreamFailure.microphoneUnavailable }
                 guard liveStreamRequest == request else { microphone.stop(); session.stop(); return }
+                guard selectedSourceID == sourceID, productionBlockerKey == nil else { throw LiveStreamFailure.preflightFailed }
                 session.update(renderSettings)
                 session.start()
                 liveStreamRequest = nil
@@ -226,7 +259,8 @@ final class StudioModel {
     var isPreparingRecording: Bool { recordingStartID != nil }
 
     func startCompositeRecording(in directory: URL, preserve10Bit: Bool = false) {
-        guard !isPreparingRecording, canStartCameraRecording, let sourceID = selectedSourceID else { return }
+        guard !isPreparingRecording, !isRecording, !isFinalizingRecording else { return }
+        guard canStartCompositeRecording, let sourceID = selectedSourceID else { recordingError = LocalizationKey.preflightInterrupted.rawValue; return }
         let id = UUID()
         recordingStartID = id
         recordingStorageLow = false
@@ -236,12 +270,16 @@ final class StudioModel {
         recordingError = nil
         savedRecording = nil
         Task {
+            guard recordingStartID == id else { return }
             defer { if recordingStartID == id { recordingStartID = nil } }
             do {
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 guard recordingStartID == id else { return }
                 guard granted else { throw TakeMicrophone.Failure.permissionDenied }
-                guard canStartCameraRecording, selectedSourceID == sourceID else { return }
+                guard canStartCompositeRecording, selectedSourceID == sourceID else {
+                    recordingError = LocalizationKey.preflightInterrupted.rawValue
+                    return
+                }
                 let graphics = outputGraphics
                 let recorder = try CameraTakeRecorder(request: takeSnapshotRequest(recordingSourceID: sourceID), parent: directory,
                     sourceID: sourceID, composite: true, preserve10Bit: preserve10Bit,
@@ -249,9 +287,10 @@ final class StudioModel {
                     graphics: graphics)
                 let microphone = TakeMicrophone(recorder: recorder)
                 try await microphone.start()
-                guard recordingStartID == id, canStartCameraRecording, selectedSourceID == sourceID,
+                guard recordingStartID == id, canStartCompositeRecording, selectedSourceID == sourceID,
                       realtimeCore.startRecording(recorder, sourceID: sourceID) else {
                     microphone.stop()
+                    if recordingStartID == id { recordingError = LocalizationKey.preflightInterrupted.rawValue }
                     return
                 }
                 self.microphone = microphone
@@ -265,13 +304,16 @@ final class StudioModel {
     }
 
     var canStartCameraRecording: Bool {
-        guard !isRecording, !isFinalizingRecording, !isBenchmarkRunning, let id = selectedSourceID,
-              benchmarkSource?.descriptor.id != id, productionBlockerKey == nil else { return false }
-        return deviceRegistry.devices.contains { $0.id == id && $0.state == .connected }
+        !isRecording && !isFinalizingRecording && checkProduction(cameraOnly: true) == nil
+    }
+
+    var canStartCompositeRecording: Bool {
+        !isRecording && !isFinalizingRecording && productionBlockerKey == nil
     }
 
     func startCameraRecording(in directory: URL, preserve10Bit: Bool = false) {
-        guard !isPreparingRecording, canStartCameraRecording, let id = selectedSourceID else { return }
+        guard !isPreparingRecording, !isRecording, !isFinalizingRecording else { return }
+        guard canStartCameraRecording, let id = selectedSourceID else { recordingError = LocalizationKey.preflightInterrupted.rawValue; return }
         recordingStorageLow = false
         recordingDroppedFrames = 0
         recordingWriteDelayed = false
@@ -303,7 +345,7 @@ final class StudioModel {
 
     var isRecording = false {
         didSet {
-            if isRecording && productionBlockerKey != nil { isRecording = false }
+            if isRecording && realtimeCore.latestVideoFrame.recordingHealth == nil { isRecording = false }
             if isRecording { debugView = .composite }
         }
     }
@@ -384,7 +426,7 @@ final class StudioModel {
 
     var outputGraphics: StudioGraphicStack {
         if let recordingGraphics { return recordingGraphics }
-        return mode == .live || mode == .record ? graphicBuses.program : graphicBuses.preview
+        return usesProgram ? graphicBuses.program : graphicBuses.preview
     }
 
     var graphicsPreviewSettings: StudioRenderSettings {
@@ -463,12 +505,12 @@ final class StudioModel {
     }
 
     func loadCompositeLUT(from url: URL) async {
-        guard mode != .live, mode != .record, !isRecording, !isPreparingRecording, !isLoadingCompositeLUT else { return }
+        guard canEditSetup, !isLoadingCompositeLUT else { return }
         isLoadingCompositeLUT = true
         defer { isLoadingCompositeLUT = false }
         do {
             let lut = try await Task.detached { try CompositeLUT.load(url) }.value
-            guard mode != .live, mode != .record, !isRecording, !isPreparingRecording else { return }
+            guard canEditSetup else { return }
             compositeLUT = lut
         } catch {
             assetImportError = error.localizedDescription
@@ -499,7 +541,7 @@ final class StudioModel {
     }
 
     func clearCompositeLUT() {
-        guard mode != .live, mode != .record, !isRecording, !isPreparingRecording, !isLoadingCompositeLUT else { return }
+        guard canEditSetup, !isLoadingCompositeLUT else { return }
         compositeLUT = nil
     }
     private(set) var scene = StudioScene.demo
@@ -513,9 +555,10 @@ final class StudioModel {
             invalidatedCalibrationRevisions[profile.id] = max(invalidatedCalibrationRevisions[profile.id] ?? 0, profile.revision)
         }
     }
-    var calibrationIssue: CalibrationProfile.Issue? {
+    var calibrationIssue: CalibrationProfile.Issue? { calibrationIssue(for: realtimeCore.latestVideoFrame.read()) }
+
+    private func calibrationIssue(for frame: VideoFrame?) -> CalibrationProfile.Issue? {
         guard let profile = calibrationProfile else { return .missing }
-        let frame = realtimeCore.latestVideoFrame.read()
         let issue = profile.issue(now: Date(), sourceID: selectedSourceID,
             width: frame.map { CVPixelBufferGetWidth($0.pixelBuffer) },
             height: frame.map { CVPixelBufferGetHeight($0.pixelBuffer) },
@@ -540,7 +583,7 @@ final class StudioModel {
         checkerboardGeneration = UUID(); isSolvingCheckerboard = false; checkerboardError = nil
     }
     var canSolveCheckerboard: Bool {
-        mode != .live && mode != .record && !isRecording && !isSolvingCheckerboard &&
+        canEditSetup && !isSolvingCheckerboard &&
             selectedSourceID != nil && cameraCalibration != nil
     }
     var outputProtection = OutputProtection.normal
@@ -554,7 +597,7 @@ final class StudioModel {
     var poseRejection: PoseMotionFilter.Rejection?
 
     func resetTrackingOrigin() {
-        guard mode != .live, mode != .record, !isRecording, let id = selectedTrackingNodeID else { return }
+        guard canEditSetup, let id = selectedTrackingNodeID else { return }
         cancelCheckerboardSolve()
         if calibrationProfile != nil { invalidateCalibrationReference() }
         trackingReferences[id]?.reset()
@@ -638,13 +681,13 @@ final class StudioModel {
     }
 
     func loadScene(from url: URL) async {
-        guard mode != .live, mode != .record, !isRecording else { return }
+        guard canEditSetup else { return }
         do {
             let loaded = try await Task.detached {
                 if url.pathExtension.lowercased() == "glb" || url.lastPathComponent.hasSuffix(".threex.json") { return try ThreeXScene.load(url) }
                 return try GLTFSceneLoader.load(url)
             }.value
-            guard mode != .live, mode != .record, !isRecording else { return }
+            guard canEditSetup else { return }
             scene = loaded
             resetTrackingOrigin()
         }
@@ -652,11 +695,11 @@ final class StudioModel {
     }
 
     func loadCalibration(from url: URL) async {
-        guard mode != .live, mode != .record, !isRecording else { return }
+        guard canEditSetup else { return }
         cancelCheckerboardSolve()
         do {
             let (loaded, profile) = try await Task.detached { try CalibrationProfile.loadCameraOrProfile(url) }.value
-            guard mode != .live, mode != .record, !isRecording else { return }
+            guard canEditSetup else { return }
             try applyCalibration(loaded, profile: profile)
         }
         catch { assetImportError = error.localizedDescription }
@@ -684,7 +727,7 @@ final class StudioModel {
     }
 
     func clearCalibration() {
-        guard mode != .live, mode != .record, !isRecording else { return }
+        guard canEditSetup else { return }
         cancelCheckerboardSolve()
         resetTrackingOrigin()
         cameraCalibration = nil
@@ -715,7 +758,7 @@ final class StudioModel {
             }
             checkerboardTask = task
             let (observation, solution) = try await task.value
-            guard checkerboardGeneration == generation, mode != .live, mode != .record, !isRecording,
+            guard checkerboardGeneration == generation, canEditSetup,
                   selectedSourceID == sourceID, cameraCalibration == original, calibrationProfile == originalProfile else { return }
             guard observation.cameraID == sourceID else { throw CheckerboardError.intrinsicsMismatch }
             let oldRevision = max(calibrationProfile?.revision ?? 0,
@@ -746,7 +789,7 @@ final class StudioModel {
     }
 
     private var stageAnchorSnapshot: (node: UUID, connection: UUID, revision: UInt64, pose: simd_float4x4)? {
-        guard mode != .live, mode != .record, !isRecording, !isSolvingCheckerboard,
+        guard canEditSetup, !isSolvingCheckerboard,
               let profile = calibrationProfile, let node = selectedTrackingNodeID,
               profile.cameraID == node, profile.revision < Int.max,
               (invalidatedCalibrationRevisions[profile.id] ?? 0) < Int.max,
@@ -785,7 +828,7 @@ final class StudioModel {
     }
 
     func saveCalibration(to url: URL) {
-        guard mode != .live, mode != .record, !isRecording, !isSolvingCheckerboard, let profile = calibrationProfile else { return }
+        guard canEditSetup, !isSolvingCheckerboard, let profile = calibrationProfile else { return }
         do { try profile.save(to: url) }
         catch { assetImportError = error.localizedDescription }
     }
@@ -926,7 +969,7 @@ final class StudioModel {
     private(set) var isBenchmarkRunning = false
 
     func startBenchmark() {
-        guard !isRecording, !isBenchmarkRunning, mode != .live, mode != .record else { return }
+        guard canEditSetup, !isBenchmarkRunning else { return }
         do {
             if let previous = benchmarkSource {
                 realtimeCore.detach(previous.descriptor.id)
@@ -1294,7 +1337,6 @@ final class StudioModel {
     }
 
     func refreshMetrics() {
-        refreshLiveStream()
         let now = DispatchTime.now().uptimeNanoseconds
         if isRecording, let id = selectedSourceID {
             realtimeCore.latestVideoFrame.observeRecordingClock(sourceID: id,
@@ -1341,6 +1383,8 @@ final class StudioModel {
             depthConfidencePercent=nil; clockUncertaintyMilliseconds=nil; trackingReason=nil
         }
         let metrics = realtimeCore.metrics.read()
+        refreshLiveStream()
+        preflight = checkProduction()
         poseAlignmentTelemetry = metrics.poseAlignment
         temporalMatteMode = metrics.temporalMatteMode
         cleanPlateState = metrics.cleanPlateID == cleanPlate?.id ? metrics.cleanPlateState : nil

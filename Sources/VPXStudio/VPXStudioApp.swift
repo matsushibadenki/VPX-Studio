@@ -7,7 +7,7 @@ struct VPXStudioApp: App {
     @State private var settings = AppSettings()
 
     var body: some Scene {
-        WindowGroup {
+        Window("VPX Studio", id: "studio") {
             StudioView(studio: studio, localization: localization, settings: settings)
                 .frame(minWidth: 980, minHeight: 640)
                 .environment(\.colorScheme, settings.effectiveColorScheme)

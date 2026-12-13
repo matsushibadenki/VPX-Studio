@@ -10,6 +10,8 @@ struct RealtimeMetricsSnapshot: Codable, Sendable {
     var temporalMatteMode: TemporalMattePolicy.Mode?
     var poseAlignment: PoseAlignmentTelemetry?
     var protection = OutputProtection.normal
+    var previewSourceID: UUID?
+    var previewSubmittedAt: Double?
     var gpuProtected = false
     var gpuDeadlineMisses: UInt64 = 0
     var inputFormats: [String: InputFormatPerformance] = [:]
@@ -124,7 +126,7 @@ final class RealtimeMetricsStore: @unchecked Sendable {
     }
 
     func recordFrameSubmitted(at time: CFTimeInterval, inputFrame: VideoFrame?, timeoutSeconds: Double = 0.5,
-                              expectedFramesPerSecond: Double = 60) {
+                              expectedFramesPerSecond: Double = 60, sourceID: UUID? = nil) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -132,6 +134,8 @@ final class RealtimeMetricsStore: @unchecked Sendable {
         if let previousFrameStart, time - previousFrameStart > (1.0 / fps) * 1.5 {
             snapshot.droppedFrameEstimate += UInt64((time - previousFrameStart) * fps) - 1
         }
+        snapshot.previewSubmittedAt = time
+        snapshot.previewSourceID = sourceID
         previousFrameStart = time
         snapshot.renderedFrameCount += 1
         framesInWindow += 1

@@ -33,11 +33,12 @@ final class LiveStreamSession: NSObject, AVAssetWriterDelegate, @unchecked Senda
         var state: RTMPPublisher.State
         var videoDrops: Int
         var audioDrops: Int
+        var protection: OutputProtection = .normal
     }
 
     var status: Status {
         settingsLock.withLock {
-            Status(state: failure.map(RTMPPublisher.State.failed) ?? publisher.state, videoDrops: videoDrops, audioDrops: audioDrops)
+            Status(state: failure.map(RTMPPublisher.State.failed) ?? publisher.state, videoDrops: videoDrops, audioDrops: audioDrops, protection: metrics.read().protection)
         }
     }
 

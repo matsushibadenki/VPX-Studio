@@ -3,6 +3,8 @@ import VPXCaptureProtocol
 import Observation
 
 enum LocalizationKey: String {
+    case preflight, preflightInput, preflightStale, preflightProfile, preflightClock, preflightTracking, preflightAlignment
+    case preflightPreview, preflightInterrupted, modeLocked, programDraftHelp, projectTarget, preflightReady
     case studioGraphics, graphicTitle, graphicBackground, removeGraphic, graphicHorizontal, graphicVertical, graphicSize
     case graphicSVGHelperUnavailable
     case graphicsPreview, graphicsProgram, graphicsDraft, graphicsProgramCurrent, graphicsTake, graphicsTakeLocked, graphicsTakeHelp

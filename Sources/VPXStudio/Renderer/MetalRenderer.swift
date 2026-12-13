@@ -32,7 +32,23 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    static func recordingSize(for size: CGSize) -> CGSize {
+        let units = floor(min(size.width / 32, size.height / 18))
+        return CGSize(width: units * 32, height: units * 18)
+    }
+
     func draw(in view: MTKView) {
+        let recorder = recordsComposite ? latestVideoFrame.compositeRecorder : nil
+        // The writer and matte index require a constant raster throughout a Take.
+        if recorder != nil, view.autoResizeDrawable {
+            let size = Self.recordingSize(for: view.drawableSize)
+            guard size.width > 0 else { return }
+            view.autoResizeDrawable = false
+            view.drawableSize = size
+        } else if recorder == nil, !view.autoResizeDrawable {
+            view.autoResizeDrawable = true
+            view.drawableSize = view.convertToBacking(view.bounds).size
+        }
         guard let drawable = view.currentDrawable else { return }
         let captureTime = CMClockGetTime(CMClockGetHostTimeClock())
         let now = CACurrentMediaTime(), snapshot = latestVideoFrame.readSnapshot()
@@ -42,7 +58,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             settings.personMatte = personMatteWorker.mask(for: frame, source: snapshot.sourceID, now: now)
         }
         do {
-            let recorder = recordsComposite && settings.debugView == .composite ? latestVideoFrame.compositeRecorder : nil
+            if recorder != nil && settings.debugView != .composite { return }
             let recordFrame: ((MTLCommandBuffer, MTLTexture, MTLTexture?, MTLFence, TakeAuxiliaryFrame) -> Void)?
             if let recorder {
                 recordFrame = { command, output, matte, fence, auxiliary in
@@ -73,7 +89,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 metrics.recordPresentation(at: drawable.presentedTime,submitted: now,captureTime: captured)
             }
             metrics.recordFrameSubmitted(at: now,inputFrame: frame,timeoutSeconds: settings.profile.inputTimeoutSeconds,
-                                         expectedFramesPerSecond: settings.profile.framesPerSecond)
+                                         expectedFramesPerSecond: settings.profile.framesPerSecond, sourceID: snapshot.sourceID)
             command.commit()
         } catch { log.error("Frame encoding failed: \(error.localizedDescription)") }
     }

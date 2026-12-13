@@ -28,7 +28,7 @@ struct LiveStreamDestination: Sendable {
 }
 
 enum LiveStreamFailure: Error, Equatable, Sendable {
-    case transportUnavailable, transportFailed, stalled, encoderFailed, microphoneUnavailable, microphoneDenied
+    case transportUnavailable, transportFailed, stalled, encoderFailed, microphoneUnavailable, microphoneDenied, preflightFailed
 }
 
 /// FFmpeg remuxes already encoded fragments to RTMP. It does not render or encode frames.

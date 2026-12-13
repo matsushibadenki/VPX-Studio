@@ -24,7 +24,7 @@ struct LiveStreamSetupView: View {
                     .foregroundStyle(.orange)
             } else if studio.mode != .live {
                 Label(localization.text(.liveStreamRequiresLive), systemImage: "info.circle")
-            } else if let blocker = studio.productionBlockerKey {
+            } else if let blocker = studio.preflight?.reason {
                 Label(localization.text(blocker), systemImage: "exclamationmark.triangle")
             } else if destination?.usesTLS == false {
                 Label(localization.text(.liveStreamPlainRTMP), systemImage: "lock.open")
@@ -59,6 +59,7 @@ extension LiveStreamFailure {
         case .stalled: .liveStreamStalled
         case .encoderFailed: .liveStreamEncoderFailed
         case .microphoneUnavailable: .liveStreamMicrophoneUnavailable
+        case .preflightFailed: .preflightInterrupted
         case .microphoneDenied: .liveStreamMicrophoneDenied
         }
     }
